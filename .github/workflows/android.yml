@@ -10,7 +10,8 @@ jobs:
   build:
 
     runs-on: ubuntu-latest
-
+    - name: Grant execute permission to Gradle
+     run: chmod +x gradlew
     steps:
     - uses: actions/checkout@v4
     - name: set up JDK 11
