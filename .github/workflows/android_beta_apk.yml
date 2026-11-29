@@ -8,22 +8,21 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
-        with:
-          submodules: true
 
-      - name: set up JDK 17
+      - name: Set up JDK 17
         uses: actions/setup-java@v6
         with:
           java-version: '17'
           distribution: 'temurin'
+
       - name: Grant execute permission for gradlew
         run: chmod +x gradlew
-      - name: Build with Gradle
-      - run: ./gradlew assembleDebug --stacktrace
+
+      - name: Run unit tests & build Debug APK
         run: ./gradlew :androbd:testDebugUnitTest :androbd:assembleDebug --stacktrace
 
       - name: Upload APK
         uses: actions/upload-artifact@v7
         with:
-          name: androbd-beta
-          path: ./**/*.apk
+          name: androbd-alto800-debug
+          path: androbd/build/outputs/apk/debug/*.apk
