@@ -38,20 +38,27 @@ android {
     }
     signingConfigs {
         release {
-            def ksPath = System.getenv("KEYSTORE_PATH")
-            if (ksPath != null && file(ksPath).exists()) {
-                storeFile file(ksPath)
+            def ksFile = file("release2.jks")
+            if (ksFile.exists()) {
+                storeFile ksFile
                 storePassword System.getenv("KEYSTORE_PASSWORD")
                 keyAlias System.getenv("KEY_ALIAS")
                 keyPassword System.getenv("KEY_PASSWORD")
             }
         }
     }
+
     buildTypes {
         release {
             minifyEnabled true
             shrinkResources true
             proguardFiles getDefaultProguardFile('proguard-android-optimize.txt'), 'proguard-rules.pro'
+            if (file("release2.jks").exists()) {
+                println ">>> Release APK signing ENABLED"
+                signingConfig signingConfigs.release
+            } else {
+                println ">>> Release APK signing DISABLED (androbd/release2.jks not found)"
+            }
         }
     }
     testOptions {
