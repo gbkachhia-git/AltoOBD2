@@ -34,10 +34,10 @@ jobs:
 
       - name: Clean up temporary keystore
         if: always()
-        run: rm -f "${{ github.workspace }}/androbd/release.jks"
+        run: rm -f "${{ github.workspace }}/androbd/release2.jks"
 
       - name: Upload Signed Release APK
         uses: actions/upload-artifact@v7
         with:
-          name: androbd-alto800-final-release
+          name: androbd-alto800-final-release2
           path: androbd/build/outputs/apk/release/*.apk
