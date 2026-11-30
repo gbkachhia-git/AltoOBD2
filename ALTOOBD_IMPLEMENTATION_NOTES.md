@@ -41,3 +41,12 @@ The uploaded ZIP omits the Git submodule contents at `plugin/`. `.gitmodules` po
 - Added JVM tests for mode-separated accumulation, disconnect gaps, full-to-full CNG economy, and partial-refill handling.
 
 These are calculation/data-layer additions. They are not yet wired into a user-facing trip screen, persistent local database, or dashboard gauges. That integration remains a separate implementation step. No Lovato EXR live data is claimed because the user has no Lovato diagnostic cable/interface.
+
+
+## Four-parameter dashboard continuation (2026-11-30)
+
+- Replaced the old selection-only gauge screen with a dedicated four-tile dashboard: RPM (01 0C), coolant temperature (01 05), current petrol consumption (01 5E + 01 0D), and trip-average petrol consumption.
+- Dashboard mode can be opened without preselecting list rows. It requests the relevant supported PIDs and offers an Add Gauge list for other numeric PIDs available from the ECU.
+- Petrol calculations require the driver to explicitly select PETROL mode. The default is UNKNOWN to avoid counting Lovato CNG operation as petrol. The direct fuel-rate PID 01 5E is optional; unsupported data is shown as unsupported.
+- See `ALTOOBD_DASHBOARD_README.md` for the behavior and limitations.
+- This source revision has not been compiled or vehicle-tested: Gradle distribution download failed due unavailable network/DNS, and no Android SDK is installed in the build environment.

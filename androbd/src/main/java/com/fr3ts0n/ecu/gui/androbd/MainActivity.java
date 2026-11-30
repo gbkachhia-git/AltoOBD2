@@ -2723,19 +2723,25 @@ public class MainActivity extends PluginManager
                     break;
 
                 case HEADUP:
-                case DASHBOARD:
                     if (getListView().getCheckedItemCount() > 0)
                     {
                         DashBoardActivity.setAdapter(getListAdapter());
                         Intent intent = new Intent(this, DashBoardActivity.class);
                         intent.putExtra(DashBoardActivity.POSITIONS, getSelectedPositions());
-                        intent.putExtra(DashBoardActivity.RES_ID,
-                                dataViewMode == DATA_VIEW_MODE.DASHBOARD
-                                        ? R.layout.dashboard
-                                        : R.layout.head_up);
+                        intent.putExtra(DashBoardActivity.RES_ID, R.layout.head_up);
                         startActivityForResult(intent, REQUEST_GRAPH_DISPLAY_DONE);
                         this.dataViewMode = dataViewMode;
                     }
+                    break;
+
+                case DASHBOARD:
+                    // AltoOBD dashboard supplies its own default PID set; user need not preselect rows.
+                    DashBoardActivity.setAdapter(getListAdapter());
+                    Intent dashboardIntent = new Intent(this, DashBoardActivity.class);
+                    dashboardIntent.putExtra(DashBoardActivity.POSITIONS, getSelectedPositions());
+                    dashboardIntent.putExtra(DashBoardActivity.RES_ID, R.layout.dashboard);
+                    startActivityForResult(dashboardIntent, REQUEST_GRAPH_DISPLAY_DONE);
+                    this.dataViewMode = dataViewMode;
                     break;
 
                 case CHART:
