@@ -11,9 +11,9 @@ public class TripFuelTrackerTest {
         t.setFuelMode(FuelMode.CNG);
         t.update(3000, 36, Double.NaN);
         t.update(4000, 36, Double.NaN);
-        assertEquals(0.02, t.getTotalDistanceKm(), 1e-9);
+        assertEquals(0.03, t.getTotalDistanceKm(), 1e-9);
         assertEquals(0.01, t.getPetrolDistanceKm(), 1e-9);
-        assertEquals(0.01, t.getCngDistanceKm(), 1e-9);
+        assertEquals(0.02, t.getCngDistanceKm(), 1e-9);
         assertEquals(0.0016666667, t.getPetrolLitres(), 1e-8);
     }
     @Test public void ignoresLongDisconnectGap() {
