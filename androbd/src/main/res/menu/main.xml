@@ -25,6 +25,11 @@
         android:title="@string/disconnect"
         android:visible="false"
         app:showAsAction="always" />
+	<item
+        android:id="@+id/fuel_rpm_dashboard"
+        android:icon="@drawable/ic_speedometer"
+        android:title="@string/fuel_rpm_dashboard"
+        app:showAsAction="ifRoom" />
 
     <!-- Data Management Group -->
     <item

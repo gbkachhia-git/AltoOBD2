@@ -1,4 +1,20 @@
 <?xml version="1.0" encoding="utf-8"?>
+<!-- Fuel & RPM Dashboard (Petrol / CNG) -->
+    <string name="fuel_rpm_dashboard">Fuel &amp; RPM Dashboard</string>
+    <string name="dash_engine_rpm">Engine RPM</string>
+    <string name="dash_mode_petrol">Petrol (km/L)</string>
+    <string name="dash_mode_cng">CNG (km/kg · EST)</string>
+    <string name="dash_fuel_title_petrol">Petrol Consumption (km/L)</string>
+    <string name="dash_fuel_title_cng">CNG Consumption (km/kg · EST)</string>
+    <string name="dash_unit_rpm">RPM</string>
+    <string name="dash_unit_kml">km/L</string>
+    <string name="dash_unit_kmkg">km/kg</string>
+    <string name="dash_status_petrol_fmt">Speed: %1$.0f km/h  |  Rate: %2$.2f L/h</string>
+    <string name="dash_status_cng_fmt">Speed: %1$.0f km/h  |  Rate: %2$.2f kg/h (EST)</string>
+    <string name="dash_trip_petrol_fmt">Petrol Avg: %1$.1f km/L  |  Dist: %2$.2f km  |  Used: %3$.2f L</string>
+    <string name="dash_trip_cng_fmt">CNG Avg (EST): %1$.1f km/kg  |  Dist: %2$.2f km  |  Used: %3$.2f kg</string>
+    <string name="dash_trip_combined_fmt">Total Trip: %1$.2f km  (Petrol: %2$.2f km | CNG: %3$.2f km)</string>
+    <string name="dash_reset_trip">Reset Trip</string>
 <resources>
     <!--  AndrOBD -->
     <string name="app_name" translatable="false">AltoOBD</string>

@@ -939,6 +939,10 @@ public class MainActivity extends PluginManager
     {
         int id = item.getItemId();
         {
+			if (id == R.id.fuel_rpm_dashboard) {
+            startActivity(new Intent(this, FuelRpmDashboardActivity.class));
+            return true;
+			}
             // Display and UI Management
             if(id == R.id.day_night_mode) {
                 // quick toggle: force the opposite of what's currently displayed
