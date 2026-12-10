@@ -29,3 +29,6 @@
 # initializer). Keeping package names avoids this whole bug class for any
 # current or future relative-resource lookup, at negligible size cost.
 -keeppackagenames
+
+# Keep SpeedView custom gauge views for XML inflation in release builds
+-keep class com.github.anastr.speedviewlib.** { *; }
