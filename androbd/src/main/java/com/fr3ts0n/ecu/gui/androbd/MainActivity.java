@@ -939,6 +939,10 @@ public class MainActivity extends PluginManager
     {
         int id = item.getItemId();
         {
+			if (id == R.id.dashboard2) {
+            startActivity(new Intent(this, Dashboard2Activity.class));
+            return true;
+			}
 			if (id == R.id.fuel_rpm_dashboard) {
             startActivity(new Intent(this, FuelRpmDashboardActivity.class));
             return true;

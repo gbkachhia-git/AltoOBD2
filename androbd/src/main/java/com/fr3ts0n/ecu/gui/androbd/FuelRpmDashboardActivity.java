@@ -1,5 +1,12 @@
 package com.fr3ts0n.ecu.gui.androbd;
 
+import com.fr3ts0n.ecu.prot.obd.ElmProt;
+import com.fr3ts0n.pvs.PvChangeEvent;
+import com.fr3ts0n.pvs.PvChangeListener;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.concurrent.atomic.AtomicInteger;
+
 import android.annotation.SuppressLint;
 import android.content.SharedPreferences;
 import android.graphics.Color;

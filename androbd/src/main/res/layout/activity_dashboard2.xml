@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<FrameLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    android:layout_width="match_parent"
+    android:layout_height="match_parent"
+    android:background="#0A0E13">
+
+    <com.fr3ts0n.ecu.gui.androbd.Dashboard2ClusterView
+        android:id="@+id/dashboard2_cluster"
+        android:layout_width="match_parent"
+        android:layout_height="match_parent" />
+</FrameLayout>

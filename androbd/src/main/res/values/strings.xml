@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-	<!-- Fuel & RPM Dashboard (Petrol / CNG + Resizable & Customizable) -->
+	<!-- Fuel & RPM Dashboard (Petrol / CNG + Resizable & Customizable) -->	
     <string name="fuel_rpm_dashboard">Fuel &amp; RPM Dashboard</string>
     <string name="dash_engine_rpm">Engine RPM</string>
     <string name="dash_mode_petrol">Petrol (km/L)</string>
@@ -20,7 +20,8 @@
     <string name="dash_trip_combined_fmt">Total Trip: %1$.2f km  (Petrol: %2$.2f km | CNG: %3$.2f km)</string>
     <string name="dash_reset_trip">Reset Trip</string>
     <string name="dash_reset_style">Reset Defaults</string>
-    <string name="dash_close">Done</string>
+    <string name="dash_close">Done</string>	
+	<string name="dashboard2_title">Dashboard 2 (Alto Cluster)</string>
     <!--  AndrOBD -->
     <string name="app_name" translatable="false">AltoOBD</string>
     <string name="copyright_fr3ts0n" translatable="false">© 2015-2026 fr3ts0n</string>

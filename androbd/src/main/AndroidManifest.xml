@@ -89,6 +89,11 @@
             android:configChanges="touchscreen|orientation|screenSize"
             android:label="@string/dashboard" />
         <activity
+         android:name=".Dashboard2Activity"
+         android:configChanges="touchscreen|orientation|screenSize|keyboardHidden"
+         android:label="@string/dashboard2_title"
+         android:screenOrientation="sensorLandscape" />
+		<activity
             android:name=".SettingsActivity"
             android:configChanges="touchscreen|orientation|screenSize"
             android:label="@string/settings" />

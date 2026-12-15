@@ -26,6 +26,11 @@
         android:visible="false"
         app:showAsAction="always" />
 	<item
+        android:id="@+id/dashboard2"
+        android:icon="@drawable/ic_headup"
+        android:title="@string/dashboard2_title"
+        app:showAsAction="ifRoom" />
+	<item
         android:id="@+id/fuel_rpm_dashboard"
         android:icon="@drawable/ic_speedometer"
         android:title="@string/fuel_rpm_dashboard"
