@@ -20,7 +20,8 @@ import java.util.Locale;
 
 /**
  * Custom 3-dial brushed-metallic landscape instrument cluster ("Dashboard 2")
- * for Maruti Suzuki Alto 800 (3-Cylinder 796cc F8D) with Petrol & CNG.
+ * for Maruti Suzuki Alto 800 (3-Cylinder 796cc F8D) with Petrol & CNG,
+ * circular GPS map bounds callback, and tappable OBD-II reconnect status pill.
  */
 public class Dashboard2ClusterView extends View {
 
@@ -29,6 +30,8 @@ public class Dashboard2ClusterView extends View {
         void onTripPodClicked();
         void onOdometerClicked();
         void onRightDialClicked();
+        void onObdPillClicked();
+        void onRightDialBoundsChanged(float cx, float cy, float innerR);
     }
 
     public static class ClusterData {
@@ -61,15 +64,17 @@ public class Dashboard2ClusterView extends View {
         public double ltftPct = 0.0;
 
         public int ecoScore = 88;
-        public int speedLimitKmh = 60;
         public int dtcCount = 0;
         public boolean rightDialTelemetryMode = false;
-        public float mapScrollOffset = 0f;
     }
 
     private ClusterData data = new ClusterData();
     private InteractionListener listener;
     private float displayedRpm = 0f;
+
+    private float lastReportedCx = -1f;
+    private float lastReportedCy = -1f;
+    private float lastReportedR = -1f;
 
     private final Paint pFill = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final Paint pStroke = new Paint(Paint.ANTI_ALIAS_FLAG);
@@ -84,6 +89,7 @@ public class Dashboard2ClusterView extends View {
     private final RectF hitRightDial = new RectF();
     private final RectF hitTripPod = new RectF();
     private final RectF hitOdoBox = new RectF();
+    private final RectF hitObdPill = new RectF();
 
     private final SimpleDateFormat dateFmt = new SimpleDateFormat("dd/MM/yyyy", Locale.US);
     private final SimpleDateFormat timeFmt = new SimpleDateFormat("HH:mm", Locale.US);
@@ -137,6 +143,11 @@ public class Dashboard2ClusterView extends View {
         if (event.getAction() == MotionEvent.ACTION_UP && listener != null) {
             float x = event.getX();
             float y = event.getY();
+            if (hitObdPill.contains(x, y)) {
+                listener.onObdPillClicked();
+                performClick();
+                return true;
+            }
             if (hitPetrolPill.contains(x, y)) {
                 listener.onFuelModeSelected(false);
                 performClick();
@@ -183,7 +194,6 @@ public class Dashboard2ClusterView extends View {
         int h = getHeight();
         if (w <= 0 || h <= 0) return;
 
-        // Smooth 60 FPS needle interpolation
         float targetRpm = (float) Math.max(0.0, Math.min(8000.0, data.rpm));
         float diff = targetRpm - displayedRpm;
         if (Math.abs(diff) > 8f) {
@@ -198,16 +208,35 @@ public class Dashboard2ClusterView extends View {
         canvas.drawRect(0, 0, w, h, pFill);
         pFill.setShader(null);
 
-        // Proportional 3-dial cluster geometry
+        // Non-overlapping 3-dial geometry so the live circular GPS map stays clear of the center bezel
         float topBarH = h * 0.12f;
         float centerCy = h * 0.54f;
         float centerCx = w * 0.50f;
-        float centerR = Math.min(h * 0.43f, w * 0.235f);
+        float centerR = Math.min(h * 0.42f, w * 0.195f);
 
-        float sideR = centerR * 0.88f;
-        float leftCx = Math.max(sideR + w * 0.015f, centerCx - centerR * 1.48f);
-        float rightCx = Math.min(w - sideR - w * 0.015f, centerCx + centerR * 1.48f);
+        float sideR = centerR * 0.78f;
+        float sideBezelW = sideR * 0.095f;
+        float rightInnerR = sideR - sideBezelW;
+
+        float minSideDist = centerR + rightInnerR + 6f;
+        float maxSideDist = (w * 0.50f) - sideR - (w * 0.008f);
+        float sideDist = Math.max(minSideDist, Math.min(centerR * 1.72f, maxSideDist));
+
+        float leftCx = centerCx - sideDist;
+        float rightCx = centerCx + sideDist;
         float sideCy = centerCy + centerR * 0.04f;
+
+        if (listener != null && (Math.abs(rightCx - lastReportedCx) > 1f
+                || Math.abs(sideCy - lastReportedCy) > 1f
+                || Math.abs(rightInnerR - lastReportedR) > 1f)) {
+            lastReportedCx = rightCx;
+            lastReportedCy = sideCy;
+            lastReportedR = rightInnerR;
+            final float fCx = rightCx, fCy = sideCy, fR = rightInnerR;
+            post(() -> {
+                if (listener != null) listener.onRightDialBoundsChanged(fCx, fCy, fR);
+            });
+        }
 
         float podR = centerR * 0.25f;
         float podY = Math.min(h - podR * 0.92f, centerCy + centerR * 0.84f);
@@ -220,7 +249,7 @@ public class Dashboard2ClusterView extends View {
 
         drawTopBar(canvas, w, topBarH, centerCx);
         drawLeftFuelDial(canvas, leftCx, sideCy, sideR);
-        drawRightMapOrTelemetryDial(canvas, rightCx, sideCy, sideR);
+        drawRightDial(canvas, rightCx, sideCy, sideR);
         drawCenterTachometerDial(canvas, centerCx, centerCy, centerR);
 
         // Bottom flanking small metallic pods
@@ -248,7 +277,6 @@ public class Dashboard2ClusterView extends View {
         pStroke.setStrokeWidth(2f);
         canvas.drawLine(0, topH, w, topH, pStroke);
 
-        // Center beveled plaque
         float plaqueW = w * 0.24f;
         float plaqueH = topH * 1.15f;
         tmpPath.reset();
@@ -273,7 +301,7 @@ public class Dashboard2ClusterView extends View {
         pText.setTextSize(topH * 0.23f);
         canvas.drawText("ALTO 800 | 3-CYL 796cc", centerCx, plaqueH * 0.82f, pText);
 
-        // Left warning & fuel indicator chips
+        // Left warning & fuel chips
         float iconY = topH * 0.54f;
         float iconStep = w * 0.043f;
         float startX = w * 0.075f;
@@ -291,31 +319,45 @@ public class Dashboard2ClusterView extends View {
         drawWarningChip(canvas, startX + iconStep * 4, iconY, iconSz, "PET", !data.isCngMode ? COL_CYAN : 0xFF334155);
         drawWarningChip(canvas, startX + iconStep * 5, iconY, iconSz, "CNG", data.isCngMode ? COL_CNG_GREEN : 0xFF334155);
 
-        // Right Date, Time & OBD-II Connected Badge
+        // Right Date, Time & Tappable OBD-II Status Pill
         Date now = new Date();
         pText.setTextAlign(Paint.Align.RIGHT);
         pText.setColor(COL_WHITE);
-        pText.setTextSize(topH * 0.42f);
-        canvas.drawText(dateFmt.format(now) + "   " + timeFmt.format(now), w * 0.895f, topH * 0.66f, pText);
+        pText.setTextSize(topH * 0.38f);
+        canvas.drawText(dateFmt.format(now) + "  " + timeFmt.format(now), w * 0.870f, topH * 0.65f, pText);
 
-        float pillW = w * 0.088f;
-        float pillH = topH * 0.66f;
-        float pillX = w * 0.905f;
+        float pillW = w * 0.115f;
+        float pillH = topH * 0.72f;
+        float pillX = w * 0.878f;
         float pillY = (topH - pillH) * 0.5f;
-        tmpRect.set(pillX, pillY, pillX + pillW, pillY + pillH);
-        pFill.setColor(data.connected ? 0x3310B981 : 0x33EF4444);
-        canvas.drawRoundRect(tmpRect, pillH * 0.25f, pillH * 0.25f, pFill);
-        pStroke.setColor(data.connected ? COL_CYAN : COL_REDLINE);
+        hitObdPill.set(pillX, pillY, pillX + pillW, pillY + pillH);
+
+        int pillAccent;
+        String statusText;
+        if ("STALLED".equalsIgnoreCase(data.elmStatus) || "RECONNECTING".equalsIgnoreCase(data.elmStatus)) {
+            pillAccent = COL_AMBER;
+            statusText = data.elmStatus;
+        } else if (data.connected) {
+            pillAccent = COL_CYAN;
+            statusText = "CONNECTED";
+        } else {
+            pillAccent = COL_REDLINE;
+            statusText = "TAP: RECONN";
+        }
+
+        pFill.setColor((pillAccent & 0x00FFFFFF) | 0x30000000);
+        canvas.drawRoundRect(hitObdPill, pillH * 0.25f, pillH * 0.25f, pFill);
+        pStroke.setColor(pillAccent);
         pStroke.setStrokeWidth(2f);
-        canvas.drawRoundRect(tmpRect, pillH * 0.25f, pillH * 0.25f, pStroke);
+        canvas.drawRoundRect(hitObdPill, pillH * 0.25f, pillH * 0.25f, pStroke);
 
         pText.setTextAlign(Paint.Align.CENTER);
         pText.setColor(COL_WHITE);
         pText.setTextSize(pillH * 0.34f);
-        canvas.drawText("OBD-II", tmpRect.centerX(), pillY + pillH * 0.44f, pText);
-        pText.setColor(data.connected ? COL_CYAN : COL_REDLINE);
-        pText.setTextSize(pillH * 0.26f);
-        canvas.drawText(data.connected ? "CONNECTED" : "OFFLINE", tmpRect.centerX(), pillY + pillH * 0.80f, pText);
+        canvas.drawText("OBD-II", hitObdPill.centerX(), pillY + pillH * 0.44f, pText);
+        pText.setColor(pillAccent);
+        pText.setTextSize(pillH * 0.24f);
+        canvas.drawText(statusText, hitObdPill.centerX(), pillY + pillH * 0.80f, pText);
     }
 
     private void drawWarningChip(Canvas canvas, float cx, float cy, float size, String label, int color) {
@@ -361,7 +403,6 @@ public class Dashboard2ClusterView extends View {
         tmpPath.addCircle(cx, cy, innerR - 2f, Path.Direction.CW);
         canvas.clipPath(tmpPath);
 
-        // Petrol top wash & CNG bottom wash
         pFill.setShader(new LinearGradient(cx, cy - innerR, cx, cy - innerR * 0.12f,
                 data.isCngMode ? 0x181B2C38 : 0x550EA5E9, 0x05000000, Shader.TileMode.CLAMP));
         canvas.drawRect(cx - innerR, cy - innerR, cx + innerR, cy - innerR * 0.12f, pFill);
@@ -373,30 +414,30 @@ public class Dashboard2ClusterView extends View {
 
         pStroke.setColor(0x5564748B);
         pStroke.setStrokeWidth(1.5f);
-        canvas.drawLine(cx - innerR * 0.88f, cy - innerR * 0.18f, cx + innerR * 0.52f, cy - innerR * 0.18f, pStroke);
-        canvas.drawLine(cx - innerR * 0.88f, cy + innerR * 0.18f, cx + innerR * 0.52f, cy + innerR * 0.18f, pStroke);
+        canvas.drawLine(cx - innerR * 0.88f, cy - innerR * 0.18f, cx + innerR * 0.56f, cy - innerR * 0.18f, pStroke);
+        canvas.drawLine(cx - innerR * 0.88f, cy + innerR * 0.18f, cx + innerR * 0.56f, cy + innerR * 0.18f, pStroke);
 
         // PETROL (Top)
         pText.setTextAlign(Paint.Align.LEFT);
         pText.setColor(COL_CYAN);
         pText.setTextSize(innerR * 0.11f);
-        canvas.drawText("PETROL", cx - innerR * 0.54f, cy - innerR * 0.56f, pText);
+        canvas.drawText("PETROL", cx - innerR * 0.56f, cy - innerR * 0.56f, pText);
 
         pText.setColor(COL_WHITE);
         pText.setTextSize(innerR * 0.22f);
         canvas.drawText(String.format(Locale.US, "%.1f", data.petrolInstKmL),
-                cx - innerR * 0.54f, cy - innerR * 0.36f, pText);
+                cx - innerR * 0.56f, cy - innerR * 0.36f, pText);
         pText.setColor(COL_CYAN);
         pText.setTextSize(innerR * 0.095f);
-        canvas.drawText("KM/L", cx - innerR * 0.02f, cy - innerR * 0.36f, pText);
+        canvas.drawText("KM/L", cx + innerR * 0.02f, cy - innerR * 0.36f, pText);
 
-        drawSegmentedBar(canvas, cx - innerR * 0.54f, cy - innerR * 0.30f, innerR * 0.85f, innerR * 0.055f,
+        drawSegmentedBar(canvas, cx - innerR * 0.56f, cy - innerR * 0.30f, innerR * 0.90f, innerR * 0.055f,
                 (float) Math.min(1.0, data.petrolInstKmL / 30.0), COL_CYAN);
 
         pText.setColor(COL_DIM_TEXT);
         pText.setTextSize(innerR * 0.085f);
         canvas.drawText(String.format(Locale.US, "RATE: %.2f L/H", data.petrolRateLh),
-                cx - innerR * 0.54f, cy - innerR * 0.21f, pText);
+                cx - innerR * 0.56f, cy - innerR * 0.21f, pText);
 
         // MIDDLE AVERAGES & ACTIVE MODE
         pText.setColor(COL_DIM_TEXT);
@@ -424,39 +465,39 @@ public class Dashboard2ClusterView extends View {
         pText.setColor(COL_WHITE);
         pText.setTextSize(innerR * 0.115f);
         canvas.drawText(String.format(Locale.US, "%.1f", data.petrolAvgKmL), cx - innerR * 0.34f, cy + innerR * 0.06f, pText);
-        canvas.drawText(String.format(Locale.US, "%.1f", data.cngAvgKmKg), cx + innerR * 0.05f, cy + innerR * 0.06f, pText);
+        canvas.drawText(String.format(Locale.US, "%.1f", data.cngAvgKmKg), cx + innerR * 0.08f, cy + innerR * 0.06f, pText);
 
         pText.setColor(COL_DIM_TEXT);
         pText.setTextSize(innerR * 0.068f);
         canvas.drawText("KM/L", cx - innerR * 0.34f, cy + innerR * 0.145f, pText);
-        canvas.drawText("KM/KG", cx + innerR * 0.05f, cy + innerR * 0.145f, pText);
+        canvas.drawText("KM/KG", cx + innerR * 0.08f, cy + innerR * 0.145f, pText);
 
         // CNG (Bottom)
         pText.setColor(COL_CNG_GREEN);
         pText.setTextSize(innerR * 0.11f);
-        canvas.drawText("CNG (EST)", cx - innerR * 0.54f, cy + innerR * 0.33f, pText);
+        canvas.drawText("CNG (EST)", cx - innerR * 0.56f, cy + innerR * 0.33f, pText);
 
         pText.setColor(COL_WHITE);
         pText.setTextSize(innerR * 0.22f);
         canvas.drawText(String.format(Locale.US, "%.1f", data.cngInstKmKg),
-                cx - innerR * 0.54f, cy + innerR * 0.53f, pText);
+                cx - innerR * 0.56f, cy + innerR * 0.53f, pText);
         pText.setColor(COL_CNG_GREEN);
         pText.setTextSize(innerR * 0.09f);
-        canvas.drawText("KM/KG", cx - innerR * 0.02f, cy + innerR * 0.53f, pText);
+        canvas.drawText("KM/KG", cx + innerR * 0.02f, cy + innerR * 0.53f, pText);
 
-        drawSegmentedBar(canvas, cx - innerR * 0.54f, cy + innerR * 0.58f, innerR * 0.85f, innerR * 0.055f,
+        drawSegmentedBar(canvas, cx - innerR * 0.56f, cy + innerR * 0.58f, innerR * 0.90f, innerR * 0.055f,
                 (float) Math.min(1.0, data.cngInstKmKg / 40.0), COL_CNG_GREEN);
 
         pText.setColor(COL_DIM_TEXT);
         pText.setTextSize(innerR * 0.085f);
         canvas.drawText(String.format(Locale.US, "RATE: %.2f KG/H", data.cngRateKgh),
-                cx - innerR * 0.54f, cy + innerR * 0.72f, pText);
+                cx - innerR * 0.56f, cy + innerR * 0.72f, pText);
 
         pText.setTextAlign(Paint.Align.CENTER);
         pText.setColor(COL_DIM_TEXT);
         pText.setTextSize(innerR * 0.07f);
-        canvas.drawText("HI", cx + innerR * 0.62f, cy - innerR * 0.38f, pText);
-        canvas.drawText("LO", cx + innerR * 0.62f, cy + innerR * 0.44f, pText);
+        canvas.drawText("HI", cx + innerR * 0.65f, cy - innerR * 0.38f, pText);
+        canvas.drawText("LO", cx + innerR * 0.65f, cy + innerR * 0.44f, pText);
 
         canvas.restore();
     }
@@ -481,7 +522,6 @@ public class Dashboard2ClusterView extends View {
         float startAngle = 135f;
         float sweepAngle = 270f;
 
-        // Glowing inner ring
         int themeGlow = data.isCngMode ? COL_CNG_GREEN : COL_CYAN;
         float ringR = innerR * 0.60f;
         tmpRect.set(cx - ringR, cy - ringR, cx + ringR, cy + ringR);
@@ -502,7 +542,6 @@ public class Dashboard2ClusterView extends View {
         pStroke.setStrokeWidth(innerR * 0.07f);
         canvas.drawArc(tmpRect, redStart, redSweep, false, pStroke);
 
-        // Ticks & 0..8 labels
         pText.setTextAlign(Paint.Align.CENTER);
         pText.setTextSize(innerR * 0.13f);
         int totalTicks = 32;
@@ -586,7 +625,7 @@ public class Dashboard2ClusterView extends View {
         pText.setTextSize(innerR * 0.115f);
         canvas.drawText(data.gear, tmpRect.centerX(), tmpRect.centerY() + innerR * 0.042f, pText);
 
-        // Odometer Box (Tap to set actual starting odometer)
+        // Odometer Box
         float odoW = innerR * 0.56f;
         float odoH = innerR * 0.18f;
         hitOdoBox.set(cx - odoW * 0.5f, cy + innerR * 0.50f, cx + odoW * 0.5f, cy + innerR * 0.50f + odoH);
@@ -630,107 +669,48 @@ public class Dashboard2ClusterView extends View {
         pGlow.setStrokeCap(Paint.Cap.BUTT);
     }
 
-    private void drawRightMapOrTelemetryDial(Canvas canvas, float cx, float cy, float r) {
+    private void drawRightDial(Canvas canvas, float cx, float cy, float r) {
         float bezelW = r * 0.095f;
         drawMetallicBezel(canvas, cx, cy, r, bezelW);
         float innerR = r - bezelW;
 
+        if (!data.rightDialTelemetryMode) {
+            pText.setTextAlign(Paint.Align.CENTER);
+            pText.setColor(COL_DIM_TEXT);
+            pText.setTextSize(innerR * 0.10f);
+            canvas.drawText("LOADING LIVE MAP...", cx, cy, pText);
+            return;
+        }
+
+        // Live Alto 800 ECU Telemetry View (tap to switch back to GPS Map)
         canvas.save();
         tmpPath.reset();
         tmpPath.addCircle(cx, cy, innerR - 2f, Path.Direction.CW);
         canvas.clipPath(tmpPath);
 
-        if (!data.rightDialTelemetryMode) {
-            pFill.setColor(0xFFE5E9EF);
-            canvas.drawCircle(cx, cy, innerR, pFill);
+        pText.setTextAlign(Paint.Align.CENTER);
+        pText.setColor(COL_CYAN);
+        pText.setTextSize(innerR * 0.105f);
+        canvas.drawText("ALTO 800 ECU LIVE", cx, cy - innerR * 0.56f, pText);
 
-            float scroll = data.mapScrollOffset % (innerR * 0.5f);
-            pFill.setColor(0xFFD5DCE4);
-            float blockStep = innerR * 0.50f;
-            for (int gx = -2; gx <= 2; gx++) {
-                for (int gy = -3; gy <= 3; gy++) {
-                    float bx = cx + gx * blockStep - innerR * 0.14f;
-                    float by = cy + gy * blockStep + scroll - innerR * 0.14f;
-                    tmpRect.set(bx, by, bx + blockStep * 0.62f, by + blockStep * 0.62f);
-                    canvas.drawRoundRect(tmpRect, 6f, 6f, pFill);
-                }
-            }
-
-            pStroke.setColor(0xFFFFFFFF);
-            pStroke.setStrokeWidth(innerR * 0.14f);
-            canvas.drawLine(cx, cy - innerR, cx, cy + innerR, pStroke);
-            pStroke.setColor(0xFF94A3B8);
-            pStroke.setStrokeWidth(3f);
-            canvas.drawLine(cx - innerR * 0.07f, cy - innerR, cx - innerR * 0.07f, cy + innerR, pStroke);
-            canvas.drawLine(cx + innerR * 0.07f, cy - innerR, cx + innerR * 0.07f, cy + innerR, pStroke);
-
-            // Red navigation chevron
-            float arrowY = cy + innerR * 0.20f;
-            float arrowSz = innerR * 0.16f;
-            tmpPath.reset();
-            tmpPath.moveTo(cx, arrowY - arrowSz);
-            tmpPath.lineTo(cx + arrowSz * 0.72f, arrowY + arrowSz * 0.78f);
-            tmpPath.lineTo(cx, arrowY + arrowSz * 0.35f);
-            tmpPath.lineTo(cx - arrowSz * 0.72f, arrowY + arrowSz * 0.78f);
-            tmpPath.close();
-            pFill.setColor(0xFFDC2626);
-            canvas.drawPath(tmpPath, pFill);
-            pStroke.setColor(COL_WHITE);
-            pStroke.setStrokeWidth(2.5f);
-            canvas.drawPath(tmpPath, pStroke);
-
-            // ECO SCORE pill
-            tmpRect.set(cx - innerR * 0.48f, cy - innerR * 0.80f, cx + innerR * 0.48f, cy - innerR * 0.60f);
-            pFill.setColor(0xDD111827);
-            canvas.drawRoundRect(tmpRect, 14f, 14f, pFill);
-            pText.setTextAlign(Paint.Align.CENTER);
-            pText.setColor(COL_CNG_GREEN);
-            pText.setTextSize(innerR * 0.095f);
-            canvas.drawText("ECO SCORE: " + data.ecoScore + "%", tmpRect.centerX(), tmpRect.centerY() + innerR * 0.032f, pText);
-
-            // SPEED LIMIT card
-            tmpRect.set(cx + innerR * 0.36f, cy - innerR * 0.24f, cx + innerR * 0.96f, cy + innerR * 0.26f);
-            pFill.setColor(0xEE111827);
-            canvas.drawRoundRect(tmpRect, 12f, 12f, pFill);
-            pStroke.setColor(0xFF64748B);
-            pStroke.setStrokeWidth(2f);
-            canvas.drawRoundRect(tmpRect, 12f, 12f, pStroke);
-
-            pText.setColor(COL_DIM_TEXT);
-            pText.setTextSize(innerR * 0.072f);
-            canvas.drawText("LIMIT", tmpRect.centerX(), tmpRect.top + innerR * 0.13f, pText);
-            pText.setColor(COL_WHITE);
-            pText.setTextSize(innerR * 0.17f);
-            canvas.drawText(String.valueOf(data.speedLimitKmh), tmpRect.centerX(), tmpRect.top + innerR * 0.32f, pText);
-            pText.setColor(COL_CYAN);
-            pText.setTextSize(innerR * 0.062f);
-            canvas.drawText("TAP: ECU", tmpRect.centerX(), tmpRect.bottom - innerR * 0.05f, pText);
-        } else {
-            // Live ECU Telemetry View (tap right dial to switch back)
-            pText.setTextAlign(Paint.Align.CENTER);
-            pText.setColor(COL_CYAN);
-            pText.setTextSize(innerR * 0.105f);
-            canvas.drawText("ALTO 800 ECU LIVE", cx, cy - innerR * 0.56f, pText);
-
-            String[] rows = {
-                String.format(Locale.US, "MAP: %.1f kPa", data.mapKpa),
-                String.format(Locale.US, "THROTTLE: %.0f%%", data.throttlePct),
-                String.format(Locale.US, "STFT: %+.1f%%", data.stftPct),
-                String.format(Locale.US, "LTFT: %+.1f%%", data.ltftPct),
-                String.format(Locale.US, "COOLANT: %.0f °C", data.coolantC),
-                String.format(Locale.US, "RX PKTS: %d", data.rxCount)
-            };
-            pText.setColor(COL_WHITE);
-            pText.setTextSize(innerR * 0.105f);
-            float startY = cy - innerR * 0.34f;
-            float rowStep = innerR * 0.165f;
-            for (int i = 0; i < rows.length; i++) {
-                canvas.drawText(rows[i], cx, startY + i * rowStep, pText);
-            }
-            pText.setColor(COL_DIM_TEXT);
-            pText.setTextSize(innerR * 0.07f);
-            canvas.drawText("TAP FOR MAP VIEW", cx, cy + innerR * 0.72f, pText);
+        String[] rows = {
+            String.format(Locale.US, "MAP: %.1f kPa", data.mapKpa),
+            String.format(Locale.US, "THROTTLE: %.0f%%", data.throttlePct),
+            String.format(Locale.US, "STFT: %+.1f%%", data.stftPct),
+            String.format(Locale.US, "LTFT: %+.1f%%", data.ltftPct),
+            String.format(Locale.US, "COOLANT: %.0f °C", data.coolantC),
+            String.format(Locale.US, "ECO:%d%%  RX:%d", data.ecoScore, data.rxCount)
+        };
+        pText.setColor(COL_WHITE);
+        pText.setTextSize(innerR * 0.105f);
+        float startY = cy - innerR * 0.34f;
+        float rowStep = innerR * 0.165f;
+        for (int i = 0; i < rows.length; i++) {
+            canvas.drawText(rows[i], cx, startY + i * rowStep, pText);
         }
+        pText.setColor(COL_CNG_GREEN);
+        pText.setTextSize(innerR * 0.075f);
+        canvas.drawText("TAP TO RETURN TO MAP", cx, cy + innerR * 0.72f, pText);
 
         canvas.restore();
     }

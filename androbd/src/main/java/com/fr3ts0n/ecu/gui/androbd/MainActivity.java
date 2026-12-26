@@ -267,6 +267,61 @@ public class MainActivity extends PluginManager
      * Member object for the BT comm services
      */
     private CommService mCommService = null;
+	private static java.lang.ref.WeakReference<MainActivity> activeMainRef = null;
+	private static volatile boolean keepObdDataActive = false;
+	private final Handler btReconnectHandler = new Handler(Looper.getMainLooper());
+	private boolean userRequestedDisconnect = false;
+	private int btReconnectAttempt = 0;
+	private static final long[] BT_RECONNECT_DELAYS_MS = {3000L, 6000L, 10000L, 15000L};
+
+	public static void setKeepObdDataActive(boolean active) {
+	 keepObdDataActive = active;
+	}
+
+	public static void requestBluetoothReconnect() {
+	 MainActivity act = (activeMainRef != null) ? activeMainRef.get() : null;
+	 if (act != null) {
+		 act.runOnUiThread(act::forceReconnectLastBluetoothNow);
+	 }
+	}
+
+	private void forceReconnectLastBluetoothNow() {
+	 if (isFinishing() || isDestroyed()) return;
+	 if (CommService.medium != CommService.MEDIUM.BLUETOOTH) return;
+	 if (mBluetoothAdapter == null || !mBluetoothAdapter.isEnabled()) return;
+	 final String lastAddr = prefs.getString(PRESELECT.LAST_DEV_ADDRESS.toString(), null);
+	 if (lastAddr == null || lastAddr.isEmpty()) return;
+
+	 userRequestedDisconnect = false;
+	 btReconnectHandler.removeCallbacksAndMessages(null);
+	 if (mCommService != null) {
+		 try {
+			 mCommService.stop();
+		 } catch (Exception ignored) {}
+	 }
+	 boolean secure = prefs.getBoolean("bt_secure_connection", false);
+	 connectBtDevice(lastAddr, secure);
+	}
+
+ private void scheduleAutoBluetoothReconnect() {
+     if (userRequestedDisconnect || isFinishing() || isDestroyed()) return;
+     if (CommService.medium != CommService.MEDIUM.BLUETOOTH) return;
+     if (mBluetoothAdapter == null || !mBluetoothAdapter.isEnabled()) return;
+     final String lastAddr = prefs.getString(PRESELECT.LAST_DEV_ADDRESS.toString(), null);
+     if (lastAddr == null || lastAddr.isEmpty()) return;
+
+     long delay = BT_RECONNECT_DELAYS_MS[Math.min(btReconnectAttempt, BT_RECONNECT_DELAYS_MS.length - 1)];
+     btReconnectAttempt++;
+     btReconnectHandler.removeCallbacksAndMessages(null);
+     btReconnectHandler.postDelayed(() -> {
+         if (!userRequestedDisconnect && !isFinishing() && !isDestroyed()
+                 && mode == MODE.OFFLINE
+                 && mBluetoothAdapter != null && mBluetoothAdapter.isEnabled()) {
+             boolean secure = prefs.getBoolean("bt_secure_connection", false);
+             connectBtDevice(lastAddr, secure);
+         }
+     }, delay);
+ }
     
     /**
      * file helper
@@ -417,14 +472,16 @@ public class MainActivity extends PluginManager
                                     .ordinal()]);
                         }
                         // if last selection shall be restored ...
-                        if (istRestoreWanted(PRESELECT.LAST_SERVICE))
-                        {
-                            if (state == ElmProt.STAT.ECU_DETECTED)
-                            {
-                                setObdService(prefs.getInt(PRESELECT.LAST_SERVICE.toString(), 0),
-                                        null);
-                            }
-                        }
+                        if (state == ElmProt.STAT.ECU_DETECTED)
+							 {
+								 if (keepObdDataActive)
+								 {
+									 setObdService(ObdProt.OBD_SVC_DATA, null);
+								 } else if (istRestoreWanted(PRESELECT.LAST_SERVICE))
+								 {
+									 setObdService(prefs.getInt(PRESELECT.LAST_SERVICE.toString(), 0), null);
+								 }
+							 }
                         break;
 
                     // handle change in number of fault codes
@@ -529,7 +586,7 @@ public class MainActivity extends PluginManager
     {
         // instantiate superclass
         super.onCreate(savedInstanceState);
-
+		activeMainRef = new java.lang.ref.WeakReference<>(this);
         // Apply locale before anything else
         SettingsActivity.applyLocale(this);
 
@@ -958,15 +1015,21 @@ public class MainActivity extends PluginManager
 
             // Connection Management
             if(id == R.id.secure_connect_scan) {
+				userRequestedDisconnect = false;
                 setMode(MODE.ONLINE);
                 return true;
             }
 
             if(id == R.id.disconnect) {
+				userRequestedDisconnect = true;
+				btReconnectHandler.removeCallbacksAndMessages(null);
                 // stop communication service
                 if (mCommService != null) {
                     mCommService.stop();
                 }
+				userRequestedDisconnect = true;
+			    btReconnectHandler.removeCallbacksAndMessages(null);
+			    activeMainRef = null;
                 setMode(MODE.OFFLINE);
                 return true;
             }
@@ -2570,6 +2633,9 @@ public class MainActivity extends PluginManager
         setStatus(getString(R.string.title_connected_to, mConnectedDeviceName));
         // send RESET to Elm adapter
         CommService.elm.reset();
+		userRequestedDisconnect = false;
+		btReconnectAttempt = 0;
+		btReconnectHandler.removeCallbacksAndMessages(null);
     }
 
     /**
@@ -2579,6 +2645,7 @@ public class MainActivity extends PluginManager
     {
         // handle further initialisations
         setMode(MODE.OFFLINE);
+		scheduleAutoBluetoothReconnect();if (istRestoreWanted(PRESELECT.LAST_SERVICE))
     }
 
     /**
