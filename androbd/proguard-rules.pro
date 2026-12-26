@@ -33,3 +33,4 @@
 # Keep SpeedView custom gauge views for XML inflation in release builds
 -keep class com.github.anastr.speedviewlib.** { *; }
 -keep class com.fr3ts0n.ecu.gui.androbd.Dashboard2ClusterView { *; }
+-keep class com.fr3ts0n.ecu.gui.androbd.CircularMapView { *; }

@@ -1,7 +1,6 @@
 package com.fr3ts0n.ecu.gui.androbd;
 
 import android.Manifest;
-import android.annotation.SuppressLint;
 import android.content.Intent;
 import android.content.SharedPreferences;
 import android.content.pm.PackageManager;
@@ -23,9 +22,6 @@ import android.text.TextWatcher;
 import android.view.View;
 import android.view.ViewOutlineProvider;
 import android.view.WindowManager;
-import android.webkit.WebSettings;
-import android.webkit.WebView;
-import android.webkit.WebViewClient;
 import android.widget.ArrayAdapter;
 import android.widget.Button;
 import android.widget.EditText;
@@ -66,8 +62,8 @@ import java.util.concurrent.atomic.AtomicInteger;
 
 /**
  * Fullscreen landscape 3-dial instrument cluster ("Dashboard 2")
- * with multi-result destination search, in-app turn-by-turn map navigation,
- * and automatic 2-stage Bluetooth stall/disconnect watchdog recovery.
+ * with native Canvas OpenStreetMap navigation, multi-result destination search,
+ * turn-by-turn banners, and 2-stage Bluetooth stall/disconnect recovery.
  */
 public class Dashboard2Activity extends AppCompatActivity
         implements Dashboard2ClusterView.InteractionListener, LocationListener {
@@ -141,7 +137,7 @@ public class Dashboard2Activity extends AppCompatActivity
     private SharedPreferences prefs;
     private Dashboard2ClusterView clusterView;
     private FrameLayout mapContainer;
-    private WebView mapWebView;
+    private CircularMapView mapView;
     private TextView tvMapBanner;
     private TextView tvMapEta;
     private TextView btnRecenterNav;
@@ -168,7 +164,6 @@ public class Dashboard2Activity extends AppCompatActivity
 
     // Live GPS, Search & Turn-by-Turn Navigation state
     private LocationManager locationManager;
-    private boolean mapPageReady = false;
     private boolean followCarMode = true;
     private boolean pendingRouteOnGps = false;
     private double currLat = Double.NaN;
@@ -181,7 +176,6 @@ public class Dashboard2Activity extends AppCompatActivity
     private long lastRouteFetchMs = 0L;
     private double lastRouteDistKm = Double.NaN;
     private double lastRouteEtaMin = Double.NaN;
-    private String lastRouteCoordsJson = null;
     private final List<NavStep> navSteps = new ArrayList<>();
     private int currentStepIdx = 0;
     private final AtomicInteger searchSeq = new AtomicInteger(0);
@@ -217,7 +211,7 @@ public class Dashboard2Activity extends AppCompatActivity
 
         clusterView = findViewById(R.id.dashboard2_cluster);
         mapContainer = findViewById(R.id.right_map_container);
-        mapWebView = findViewById(R.id.right_map_webview);
+        mapView = findViewById(R.id.right_map_view);
         tvMapBanner = findViewById(R.id.tv_map_banner);
         tvMapEta = findViewById(R.id.tv_map_eta);
         btnRecenterNav = findViewById(R.id.btn_recenter_nav);
@@ -227,6 +221,12 @@ public class Dashboard2Activity extends AppCompatActivity
 
         findViewById(R.id.btn_set_dest).setOnClickListener(v -> showDestinationDialog());
         findViewById(R.id.btn_toggle_ecu).setOnClickListener(v -> onRightDialClicked());
+        findViewById(R.id.btn_map_zoom_in).setOnClickListener(v -> {
+            if (mapView != null) mapView.zoomIn();
+        });
+        findViewById(R.id.btn_map_zoom_out).setOnClickListener(v -> {
+            if (mapView != null) mapView.zoomOut();
+        });
         tvMapBanner.setOnClickListener(v -> showDestinationDialog());
         if (tvMapEta != null) {
             tvMapEta.setOnClickListener(v -> showDestinationDialog());
@@ -235,107 +235,25 @@ public class Dashboard2Activity extends AppCompatActivity
             btnRecenterNav.setOnClickListener(v -> toggleNavCameraMode());
         }
 
-        setupCircularMapWebView();
+        if (!Double.isNaN(destLat) && !Double.isNaN(destLon) && mapView != null) {
+            mapView.setDestination(destLat, destLon, true);
+            pendingRouteOnGps = true;
+        }
+
         locationManager = (LocationManager) getSystemService(LOCATION_SERVICE);
         updateMapBannerText();
     }
 
-    @SuppressLint("SetJavaScriptEnabled")
-    private void setupCircularMapWebView() {
-        WebSettings ws = mapWebView.getSettings();
-        ws.setJavaScriptEnabled(true);
-        ws.setDomStorageEnabled(true);
-        ws.setCacheMode(WebSettings.LOAD_DEFAULT);
-        ws.setGeolocationEnabled(true);
-        ws.setUserAgentString("AltoOBD2-Android/1.0 (Android WebView)");
-        mapWebView.setWebViewClient(new WebViewClient() {
-            @Override
-            public void onPageFinished(WebView view, String url) {
-                mapPageReady = true;
-                pushLocationAndDestToMap();
-                if (lastRouteCoordsJson != null) {
-                    mapWebView.evaluateJavascript("setRoute(" + lastRouteCoordsJson + ",true);", null);
-                } else if (!Double.isNaN(destLat)) {
-                    if (!Double.isNaN(currLat)) {
-                        fetchDrivingRouteAsync(true);
-                    } else {
-                        pendingRouteOnGps = true;
-                        mapWebView.evaluateJavascript(
-                                String.format(Locale.US, "focusDestination(%.6f,%.6f);", destLat, destLon), null);
-                    }
-                }
-            }
-        });
-        mapWebView.loadDataWithBaseURL("https://altoobd2.local/", buildLeafletHtml(),
-                "text/html", "UTF-8", null);
-    }
-
-    private String buildLeafletHtml() {
-        return "<!DOCTYPE html><html><head>"
-                + "<meta name='viewport' content='width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no'/>"
-                + "<meta name='referrer' content='origin'/>"
-                + "<link rel='stylesheet' href='https://cdn.jsdelivr.net/npm/leaflet@1.9.4/dist/leaflet.css'/>"
-                + "<script src='https://cdn.jsdelivr.net/npm/leaflet@1.9.4/dist/leaflet.js'></script>"
-                + "<style>html,body,#map{margin:0;padding:0;width:100%;height:100%;background:#e5e9ef;}"
-                + ".leaflet-control-attribution,.leaflet-control-zoom{display:none!important;}"
-                + ".car-arrow{width:0;height:0;border-left:9px solid transparent;border-right:9px solid transparent;"
-                + "border-bottom:22px solid #dc2626;filter:drop-shadow(0 0 3px #fff);transform-origin:center;}"
-                + "</style></head><body><div id='map'></div><script>"
-                + "var map=L.map('map',{zoomControl:false,attributionControl:false}).setView([23.0225,72.5714],14);"
-                + "L.tileLayer('https://{s}.basemaps.cartocdn.com/rastertiles/voyager/{z}/{x}/{y}{r}.png',"
-                + "{subdomains:'abcd',maxZoom:19}).addTo(map);"
-                + "var carMarker=null, destMarker=null, routeLine=null, routeHalo=null;"
-                + "function updateCar(lat,lon,bearing,follow){"
-                + "  var icon=L.divIcon({className:'',html:\"<div class='car-arrow' style='transform:rotate(\"+bearing+\"deg)'></div>\",iconSize:[18,22],iconAnchor:[9,11]});"
-                + "  if(!carMarker){carMarker=L.marker([lat,lon],{icon:icon,zIndexOffset:1000}).addTo(map);}else{carMarker.setLatLng([lat,lon]);carMarker.setIcon(icon);}"
-                + "  if(follow){map.setView([lat,lon], 16, {animate:true});}"
-                + "}"
-                + "function setDest(lat,lon){"
-                + "  if(destMarker){map.removeLayer(destMarker);}"
-                + "  destMarker=L.circleMarker([lat,lon],{radius:8,color:'#ffffff',weight:3,fillColor:'#0284c7',fillOpacity:1}).addTo(map);"
-                + "}"
-                + "function focusDestination(lat,lon){"
-                + "  setDest(lat,lon);"
-                + "  map.setView([lat,lon], 15, {animate:true});"
-                + "}"
-                + "function setRoute(pts, fitNow){"
-                + "  if(routeLine){map.removeLayer(routeLine);}"
-                + "  if(routeHalo){map.removeLayer(routeHalo);}"
-                + "  if(pts && pts.length>1){"
-                + "    routeHalo=L.polyline(pts,{color:'#ffffff',weight:8,opacity:0.85}).addTo(map);"
-                + "    routeLine=L.polyline(pts,{color:'#0284c7',weight:5,opacity:0.95}).addTo(map);"
-                + "    if(fitNow){map.fitBounds(routeLine.getBounds(),{padding:[32,32]});}"
-                + "  }"
-                + "}"
-                + "function setFallbackLine(sLat,sLon,dLat,dLon){"
-                + "  if(routeLine){map.removeLayer(routeLine);}"
-                + "  if(routeHalo){map.removeLayer(routeHalo);}"
-                + "  routeLine=L.polyline([[sLat,sLon],[dLat,dLon]],{color:'#f59e0b',weight:4,dashArray:'8,8'}).addTo(map);"
-                + "  map.fitBounds(routeLine.getBounds(),{padding:[32,32]});"
-                + "}"
-                + "function fitRouteBounds(){"
-                + "  if(routeLine){map.fitBounds(routeLine.getBounds(),{padding:[32,32]});}"
-                + "}"
-                + "function clearRoute(){"
-                + "  if(destMarker){map.removeLayer(destMarker);destMarker=null;}"
-                + "  if(routeLine){map.removeLayer(routeLine);routeLine=null;}"
-                + "  if(routeHalo){map.removeLayer(routeHalo);routeHalo=null;}"
-                + "}"
-                + "</script></body></html>";
-    }
-
     private void toggleNavCameraMode() {
-        if (!mapPageReady || mapWebView == null) return;
+        if (mapView == null) return;
         followCarMode = !followCarMode;
         if (followCarMode) {
             if (btnRecenterNav != null) btnRecenterNav.setText("NAV");
-            if (!Double.isNaN(currLat)) {
-                pushLocationAndDestToMap();
-            }
+            mapView.centerOnCar(16);
             Toast.makeText(this, "Navigation: Follow Car", Toast.LENGTH_SHORT).show();
         } else {
             if (btnRecenterNav != null) btnRecenterNav.setText("FIT");
-            mapWebView.evaluateJavascript("fitRouteBounds();", null);
+            mapView.fitRouteBounds();
             Toast.makeText(this, "Navigation: Full Route View", Toast.LENGTH_SHORT).show();
         }
     }
@@ -397,8 +315,8 @@ public class Dashboard2Activity extends AppCompatActivity
     protected void onDestroy() {
         super.onDestroy();
         ioExecutor.shutdownNow();
-        if (mapWebView != null) {
-            mapWebView.destroy();
+        if (mapView != null) {
+            mapView.shutdown();
         }
     }
 
@@ -488,13 +406,15 @@ public class Dashboard2Activity extends AppCompatActivity
         if (loc.hasBearing() && loc.getSpeed() > 0.8f) {
             currBearing = loc.getBearing();
         }
-        pushLocationAndDestToMap();
+        if (mapView != null) {
+            mapView.setCarLocation(currLat, currLon, currBearing, followCarMode);
+        }
         updateActiveNavStep();
         updateMapBannerText();
 
         if (!Double.isNaN(destLat)) {
             long now = System.currentTimeMillis();
-            if (pendingRouteOnGps || (now - lastRouteFetchMs > 20_000L)) {
+            if (pendingRouteOnGps || (now - lastRouteFetchMs > 25_000L)) {
                 boolean fitFirst = pendingRouteOnGps;
                 pendingRouteOnGps = false;
                 fetchDrivingRouteAsync(fitFirst);
@@ -505,19 +425,6 @@ public class Dashboard2Activity extends AppCompatActivity
     @Override public void onProviderEnabled(@NonNull String provider) { startLocationUpdates(); }
     @Override public void onProviderDisabled(@NonNull String provider) {}
     @Override public void onStatusChanged(String provider, int status, Bundle extras) {}
-
-    private void pushLocationAndDestToMap() {
-        if (!mapPageReady || mapWebView == null) return;
-        if (!Double.isNaN(currLat) && !Double.isNaN(currLon)) {
-            String js = String.format(Locale.US, "updateCar(%.6f,%.6f,%.1f,%s);",
-                    currLat, currLon, currBearing, followCarMode ? "true" : "false");
-            mapWebView.evaluateJavascript(js, null);
-        }
-        if (!Double.isNaN(destLat) && !Double.isNaN(destLon)) {
-            String js = String.format(Locale.US, "setDest(%.6f,%.6f);", destLat, destLon);
-            mapWebView.evaluateJavascript(js, null);
-        }
-    }
 
     // ------------------------------------------------------------------
     // Multi-Option Destination Search Dialog (Live Suggestions + Picker)
@@ -641,7 +548,6 @@ public class Dashboard2Activity extends AppCompatActivity
     private void searchPlaceOptionsAsync(final String query, final int seq, final PlaceResultsCallback callback) {
         ioExecutor.execute(() -> {
             List<PlaceOption> results = new ArrayList<>();
-            // 1. Primary: OpenStreetMap Nominatim (up to 8 results biased near current GPS)
             try {
                 StringBuilder urlSb = new StringBuilder(
                         "https://nominatim.openstreetmap.org/search?format=json&addressdetails=1&limit=8&q=")
@@ -666,7 +572,6 @@ public class Dashboard2Activity extends AppCompatActivity
                 }
             } catch (Exception ignored) {}
 
-            // 2. Fallback: Android Geocoder (up to 6 matches) if Nominatim returns empty
             if (results.isEmpty() && Geocoder.isPresent()) {
                 try {
                     Geocoder geo = new Geocoder(this, Locale.getDefault());
@@ -720,7 +625,6 @@ public class Dashboard2Activity extends AppCompatActivity
         lastRouteFetchMs = 0L;
         lastRouteDistKm = Double.NaN;
         lastRouteEtaMin = Double.NaN;
-        lastRouteCoordsJson = null;
         navSteps.clear();
         currentStepIdx = 0;
         followCarMode = false; // Show full route overview first
@@ -736,9 +640,12 @@ public class Dashboard2Activity extends AppCompatActivity
             refreshBestLastKnownLocation();
         }
 
-        if (mapPageReady && mapWebView != null) {
-            mapWebView.evaluateJavascript(
-                    String.format(Locale.US, "focusDestination(%.6f,%.6f);", destLat, destLon), null);
+        if (mapView != null) {
+            mapView.setRoutePoints(null, false);
+            mapView.setDestination(destLat, destLon, Double.isNaN(currLat));
+            if (!Double.isNaN(currLat)) {
+                mapView.fitRouteBounds();
+            }
         }
 
         if (Double.isNaN(currLat)) {
@@ -775,14 +682,13 @@ public class Dashboard2Activity extends AppCompatActivity
                 destLon = Double.NaN;
                 lastRouteDistKm = Double.NaN;
                 lastRouteEtaMin = Double.NaN;
-                lastRouteCoordsJson = null;
                 navSteps.clear();
                 currentStepIdx = 0;
                 pendingRouteOnGps = false;
                 followCarMode = true;
                 if (btnRecenterNav != null) btnRecenterNav.setText("NAV");
                 persistState();
-                if (mapPageReady) mapWebView.evaluateJavascript("clearRoute();", null);
+                if (mapView != null) mapView.clearRoute();
                 updateMapBannerText();
             }
         }).show();
@@ -825,10 +731,10 @@ public class Dashboard2Activity extends AppCompatActivity
                     Location.distanceBetween(sLat, sLon, dLat, dLon, direct);
                     lastRouteDistKm = direct[0] / 1000.0;
                     lastRouteEtaMin = Double.NaN;
-                    if (mapPageReady && mapWebView != null) {
-                        mapWebView.evaluateJavascript(
-                                String.format(Locale.US, "setDest(%.6f,%.6f);setFallbackLine(%.6f,%.6f,%.6f,%.6f);",
-                                        dLat, dLon, sLat, sLon, dLat, dLon), null);
+                    if (mapView != null) {
+                        mapView.setRoutePoints(null, false);
+                        mapView.setDestination(dLat, dLon, false);
+                        if (fitRouteNow) mapView.fitRouteBounds();
                     }
                     updateMapBannerText();
                 });
@@ -840,15 +746,11 @@ public class Dashboard2Activity extends AppCompatActivity
                 final double etaMin = routeObj.getDouble("duration") / 60.0;
                 JSONArray coords = routeObj.getJSONObject("geometry").getJSONArray("coordinates");
 
-                JSONArray leafletPts = new JSONArray();
+                final List<double[]> pts = new ArrayList<>(coords.length());
                 for (int i = 0; i < coords.length(); i++) {
                     JSONArray c = coords.getJSONArray(i);
-                    JSONArray pt = new JSONArray();
-                    pt.put(c.getDouble(1));
-                    pt.put(c.getDouble(0));
-                    leafletPts.put(pt);
+                    pts.add(new double[]{c.getDouble(1), c.getDouble(0)}); // [lat, lon]
                 }
-                final String coordsJson = leafletPts.toString();
 
                 final List<NavStep> parsedSteps = new ArrayList<>();
                 JSONArray legs = routeObj.optJSONArray("legs");
@@ -875,16 +777,13 @@ public class Dashboard2Activity extends AppCompatActivity
                 uiHandler.post(() -> {
                     lastRouteDistKm = distKm;
                     lastRouteEtaMin = etaMin;
-                    lastRouteCoordsJson = coordsJson;
                     navSteps.clear();
                     navSteps.addAll(parsedSteps);
                     currentStepIdx = (navSteps.size() > 1) ? 1 : 0;
 
-                    if (mapPageReady && mapWebView != null) {
-                        mapWebView.evaluateJavascript(
-                                String.format(Locale.US, "setDest(%.6f,%.6f);", dLat, dLon)
-                                        + "setRoute(" + coordsJson + "," + (fitRouteNow ? "true" : "false") + ");",
-                                null);
+                    if (mapView != null) {
+                        mapView.setDestination(dLat, dLon, false);
+                        mapView.setRoutePoints(pts, fitRouteNow);
                     }
                     updateActiveNavStep();
                     updateMapBannerText();
@@ -979,9 +878,9 @@ public class Dashboard2Activity extends AppCompatActivity
 
     private String httpGet(String urlStr) throws Exception {
         HttpURLConnection conn = (HttpURLConnection) new URL(urlStr).openConnection();
-        conn.setConnectTimeout(7000);
-        conn.setReadTimeout(7000);
-        conn.setRequestProperty("User-Agent", "AltoOBD2-Android/1.0");
+        conn.setConnectTimeout(12000);
+        conn.setReadTimeout(12000);
+        conn.setRequestProperty("User-Agent", "AltoOBD2-Android/1.0 (+https://github.com/AltoOBD2)");
         conn.setRequestProperty("Accept", "application/json");
         try (BufferedReader br = new BufferedReader(new InputStreamReader(conn.getInputStream()))) {
             StringBuilder sb = new StringBuilder();
