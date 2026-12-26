@@ -435,6 +435,12 @@ public class Dashboard2Activity extends AppCompatActivity
 
     private void refreshBestLastKnownLocation() {
         if (locationManager == null) return;
+        boolean fineOk = ContextCompat.checkSelfPermission(this, Manifest.permission.ACCESS_FINE_LOCATION)
+                == PackageManager.PERMISSION_GRANTED;
+        boolean coarseOk = ContextCompat.checkSelfPermission(this, Manifest.permission.ACCESS_COARSE_LOCATION)
+                == PackageManager.PERMISSION_GRANTED;
+        if (!fineOk && !coarseOk) return;
+
         String[] providers = (Build.VERSION.SDK_INT >= 31)
                 ? new String[]{LocationManager.FUSED_PROVIDER, LocationManager.GPS_PROVIDER,
                 LocationManager.NETWORK_PROVIDER, LocationManager.PASSIVE_PROVIDER}
@@ -448,7 +454,11 @@ public class Dashboard2Activity extends AppCompatActivity
                 if (loc != null && (best == null || loc.getTime() > best.getTime())) {
                     best = loc;
                 }
-            } catch (Exception ignored) {}
+            } catch (SecurityException ignored) {
+                return;
+            } catch (Exception ignored) {
+                // Provider unavailable on this device
+            }
         }
         if (best != null) {
             onLocationChanged(best);
