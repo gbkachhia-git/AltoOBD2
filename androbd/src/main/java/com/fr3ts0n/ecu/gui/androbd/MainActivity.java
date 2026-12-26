@@ -2645,7 +2645,7 @@ public class MainActivity extends PluginManager
     {
         // handle further initialisations
         setMode(MODE.OFFLINE);
-		scheduleAutoBluetoothReconnect();if (istRestoreWanted(PRESELECT.LAST_SERVICE))
+		scheduleAutoBluetoothReconnect();
     }
 
     /**
