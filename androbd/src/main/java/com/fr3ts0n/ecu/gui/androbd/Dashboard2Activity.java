@@ -5,6 +5,7 @@ import android.annotation.SuppressLint;
 import android.content.Intent;
 import android.content.SharedPreferences;
 import android.content.pm.PackageManager;
+import android.graphics.Color;
 import android.graphics.Outline;
 import android.location.Address;
 import android.location.Geocoder;
@@ -12,19 +13,25 @@ import android.location.Location;
 import android.location.LocationListener;
 import android.location.LocationManager;
 import android.net.Uri;
+import android.os.Build;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
+import android.text.Editable;
 import android.text.InputType;
+import android.text.TextWatcher;
 import android.view.View;
 import android.view.ViewOutlineProvider;
 import android.view.WindowManager;
 import android.webkit.WebSettings;
 import android.webkit.WebView;
 import android.webkit.WebViewClient;
+import android.widget.ArrayAdapter;
+import android.widget.Button;
 import android.widget.EditText;
 import android.widget.FrameLayout;
 import android.widget.LinearLayout;
+import android.widget.ListView;
 import android.widget.TextView;
 import android.widget.Toast;
 
@@ -59,8 +66,8 @@ import java.util.concurrent.atomic.AtomicInteger;
 
 /**
  * Fullscreen landscape 3-dial instrument cluster ("Dashboard 2")
- * with live GPS OpenStreetMap navigation, destination routing,
- * and automatic Bluetooth stall/disconnect watchdog recovery.
+ * with multi-result destination search, in-app turn-by-turn map navigation,
+ * and automatic 2-stage Bluetooth stall/disconnect watchdog recovery.
  */
 public class Dashboard2Activity extends AppCompatActivity
         implements Dashboard2ClusterView.InteractionListener, LocationListener {
@@ -101,15 +108,47 @@ public class Dashboard2Activity extends AppCompatActivity
         0x04, 0x05, 0x06, 0x07, 0x0B, 0x0C, 0x0D, 0x0F, 0x10, 0x11, 0x42, 0x5E
     };
 
+    private static class PlaceOption {
+        final String shortTitle;
+        final String displayLabel;
+        final double lat;
+        final double lon;
+
+        PlaceOption(String shortTitle, String displayLabel, double lat, double lon) {
+            this.shortTitle = shortTitle;
+            this.displayLabel = displayLabel;
+            this.lat = lat;
+            this.lon = lon;
+        }
+    }
+
+    private static class NavStep {
+        final String arrow;
+        final String action;
+        final String roadName;
+        final double lat;
+        final double lon;
+
+        NavStep(String arrow, String action, String roadName, double lat, double lon) {
+            this.arrow = arrow;
+            this.action = action;
+            this.roadName = roadName;
+            this.lat = lat;
+            this.lon = lon;
+        }
+    }
+
     private SharedPreferences prefs;
     private Dashboard2ClusterView clusterView;
     private FrameLayout mapContainer;
     private WebView mapWebView;
     private TextView tvMapBanner;
+    private TextView tvMapEta;
+    private TextView btnRecenterNav;
 
     private final Dashboard2ClusterView.ClusterData state = new Dashboard2ClusterView.ClusterData();
     private final Handler uiHandler = new Handler(Looper.getMainLooper());
-    private final ExecutorService ioExecutor = Executors.newSingleThreadExecutor();
+    private final ExecutorService ioExecutor = Executors.newCachedThreadPool();
 
     // OBD polling & stall watchdog state
     private final AtomicInteger rxCount = new AtomicInteger(0);
@@ -127,18 +166,25 @@ public class Dashboard2Activity extends AppCompatActivity
     private double cngDistKm = 0.0;
     private double cngUsedKg = 0.0;
 
-    // Live GPS & Destination state
+    // Live GPS, Search & Turn-by-Turn Navigation state
     private LocationManager locationManager;
     private boolean mapPageReady = false;
+    private boolean followCarMode = true;
+    private boolean pendingRouteOnGps = false;
     private double currLat = Double.NaN;
     private double currLon = Double.NaN;
     private float currBearing = 0f;
+
     private String destName = "";
     private double destLat = Double.NaN;
     private double destLon = Double.NaN;
     private long lastRouteFetchMs = 0L;
     private double lastRouteDistKm = Double.NaN;
     private double lastRouteEtaMin = Double.NaN;
+    private String lastRouteCoordsJson = null;
+    private final List<NavStep> navSteps = new ArrayList<>();
+    private int currentStepIdx = 0;
+    private final AtomicInteger searchSeq = new AtomicInteger(0);
 
     private final PvChangeListener pvListener = new PvChangeListener() {
         @Override
@@ -173,6 +219,8 @@ public class Dashboard2Activity extends AppCompatActivity
         mapContainer = findViewById(R.id.right_map_container);
         mapWebView = findViewById(R.id.right_map_webview);
         tvMapBanner = findViewById(R.id.tv_map_banner);
+        tvMapEta = findViewById(R.id.tv_map_eta);
+        btnRecenterNav = findViewById(R.id.btn_recenter_nav);
 
         clusterView.setInteractionListener(this);
         clusterView.updateData(state);
@@ -180,9 +228,16 @@ public class Dashboard2Activity extends AppCompatActivity
         findViewById(R.id.btn_set_dest).setOnClickListener(v -> showDestinationDialog());
         findViewById(R.id.btn_toggle_ecu).setOnClickListener(v -> onRightDialClicked());
         tvMapBanner.setOnClickListener(v -> showDestinationDialog());
+        if (tvMapEta != null) {
+            tvMapEta.setOnClickListener(v -> showDestinationDialog());
+        }
+        if (btnRecenterNav != null) {
+            btnRecenterNav.setOnClickListener(v -> toggleNavCameraMode());
+        }
 
         setupCircularMapWebView();
         locationManager = (LocationManager) getSystemService(LOCATION_SERVICE);
+        updateMapBannerText();
     }
 
     @SuppressLint("SetJavaScriptEnabled")
@@ -192,52 +247,97 @@ public class Dashboard2Activity extends AppCompatActivity
         ws.setDomStorageEnabled(true);
         ws.setCacheMode(WebSettings.LOAD_DEFAULT);
         ws.setGeolocationEnabled(true);
+        ws.setUserAgentString("AltoOBD2-Android/1.0 (Android WebView)");
         mapWebView.setWebViewClient(new WebViewClient() {
             @Override
             public void onPageFinished(WebView view, String url) {
                 mapPageReady = true;
                 pushLocationAndDestToMap();
-                if (!Double.isNaN(currLat) && !Double.isNaN(destLat)) {
-                    fetchDrivingRouteAsync();
+                if (lastRouteCoordsJson != null) {
+                    mapWebView.evaluateJavascript("setRoute(" + lastRouteCoordsJson + ",true);", null);
+                } else if (!Double.isNaN(destLat)) {
+                    if (!Double.isNaN(currLat)) {
+                        fetchDrivingRouteAsync(true);
+                    } else {
+                        pendingRouteOnGps = true;
+                        mapWebView.evaluateJavascript(
+                                String.format(Locale.US, "focusDestination(%.6f,%.6f);", destLat, destLon), null);
+                    }
                 }
             }
         });
-        mapWebView.loadDataWithBaseURL("https://tile.openstreetmap.org/", buildLeafletHtml(),
+        mapWebView.loadDataWithBaseURL("https://altoobd2.local/", buildLeafletHtml(),
                 "text/html", "UTF-8", null);
     }
 
     private String buildLeafletHtml() {
         return "<!DOCTYPE html><html><head>"
                 + "<meta name='viewport' content='width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no'/>"
-                + "<link rel='stylesheet' href='https://unpkg.com/leaflet@1.9.4/dist/leaflet.css'/>"
-                + "<script src='https://unpkg.com/leaflet@1.9.4/dist/leaflet.js'></script>"
+                + "<meta name='referrer' content='origin'/>"
+                + "<link rel='stylesheet' href='https://cdn.jsdelivr.net/npm/leaflet@1.9.4/dist/leaflet.css'/>"
+                + "<script src='https://cdn.jsdelivr.net/npm/leaflet@1.9.4/dist/leaflet.js'></script>"
                 + "<style>html,body,#map{margin:0;padding:0;width:100%;height:100%;background:#e5e9ef;}"
                 + ".leaflet-control-attribution,.leaflet-control-zoom{display:none!important;}"
                 + ".car-arrow{width:0;height:0;border-left:9px solid transparent;border-right:9px solid transparent;"
                 + "border-bottom:22px solid #dc2626;filter:drop-shadow(0 0 3px #fff);transform-origin:center;}"
                 + "</style></head><body><div id='map'></div><script>"
-                + "var map=L.map('map',{zoomControl:false,attributionControl:false}).setView([23.0225,72.5714],15);"
-                + "L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png',{maxZoom:19}).addTo(map);"
-                + "var carMarker=null, destMarker=null, routeLine=null;"
-                + "function updateCar(lat,lon,bearing){"
+                + "var map=L.map('map',{zoomControl:false,attributionControl:false}).setView([23.0225,72.5714],14);"
+                + "L.tileLayer('https://{s}.basemaps.cartocdn.com/rastertiles/voyager/{z}/{x}/{y}{r}.png',"
+                + "{subdomains:'abcd',maxZoom:19}).addTo(map);"
+                + "var carMarker=null, destMarker=null, routeLine=null, routeHalo=null;"
+                + "function updateCar(lat,lon,bearing,follow){"
                 + "  var icon=L.divIcon({className:'',html:\"<div class='car-arrow' style='transform:rotate(\"+bearing+\"deg)'></div>\",iconSize:[18,22],iconAnchor:[9,11]});"
-                + "  if(!carMarker){carMarker=L.marker([lat,lon],{icon:icon}).addTo(map);}else{carMarker.setLatLng([lat,lon]);carMarker.setIcon(icon);}"
-                + "  map.setView([lat,lon], Math.max(map.getZoom(),15), {animate:true});"
+                + "  if(!carMarker){carMarker=L.marker([lat,lon],{icon:icon,zIndexOffset:1000}).addTo(map);}else{carMarker.setLatLng([lat,lon]);carMarker.setIcon(icon);}"
+                + "  if(follow){map.setView([lat,lon], 16, {animate:true});}"
                 + "}"
-                + "function setDest(lat,lon,name){"
+                + "function setDest(lat,lon){"
                 + "  if(destMarker){map.removeLayer(destMarker);}"
-                + "  destMarker=L.circleMarker([lat,lon],{radius:8,color:'#0284c7',fillColor:'#38d4f5',fillOpacity:0.95}).addTo(map);"
+                + "  destMarker=L.circleMarker([lat,lon],{radius:8,color:'#ffffff',weight:3,fillColor:'#0284c7',fillOpacity:1}).addTo(map);"
                 + "}"
-                + "function setRoute(coordsJson){"
+                + "function focusDestination(lat,lon){"
+                + "  setDest(lat,lon);"
+                + "  map.setView([lat,lon], 15, {animate:true});"
+                + "}"
+                + "function setRoute(pts, fitNow){"
                 + "  if(routeLine){map.removeLayer(routeLine);}"
-                + "  var pts=JSON.parse(coordsJson);"
-                + "  if(pts && pts.length>1){routeLine=L.polyline(pts,{color:'#0284c7',weight:5,opacity:0.9}).addTo(map);}"
+                + "  if(routeHalo){map.removeLayer(routeHalo);}"
+                + "  if(pts && pts.length>1){"
+                + "    routeHalo=L.polyline(pts,{color:'#ffffff',weight:8,opacity:0.85}).addTo(map);"
+                + "    routeLine=L.polyline(pts,{color:'#0284c7',weight:5,opacity:0.95}).addTo(map);"
+                + "    if(fitNow){map.fitBounds(routeLine.getBounds(),{padding:[32,32]});}"
+                + "  }"
+                + "}"
+                + "function setFallbackLine(sLat,sLon,dLat,dLon){"
+                + "  if(routeLine){map.removeLayer(routeLine);}"
+                + "  if(routeHalo){map.removeLayer(routeHalo);}"
+                + "  routeLine=L.polyline([[sLat,sLon],[dLat,dLon]],{color:'#f59e0b',weight:4,dashArray:'8,8'}).addTo(map);"
+                + "  map.fitBounds(routeLine.getBounds(),{padding:[32,32]});"
+                + "}"
+                + "function fitRouteBounds(){"
+                + "  if(routeLine){map.fitBounds(routeLine.getBounds(),{padding:[32,32]});}"
                 + "}"
                 + "function clearRoute(){"
                 + "  if(destMarker){map.removeLayer(destMarker);destMarker=null;}"
                 + "  if(routeLine){map.removeLayer(routeLine);routeLine=null;}"
+                + "  if(routeHalo){map.removeLayer(routeHalo);routeHalo=null;}"
                 + "}"
                 + "</script></body></html>";
+    }
+
+    private void toggleNavCameraMode() {
+        if (!mapPageReady || mapWebView == null) return;
+        followCarMode = !followCarMode;
+        if (followCarMode) {
+            if (btnRecenterNav != null) btnRecenterNav.setText("NAV");
+            if (!Double.isNaN(currLat)) {
+                pushLocationAndDestToMap();
+            }
+            Toast.makeText(this, "Navigation: Follow Car", Toast.LENGTH_SHORT).show();
+        } else {
+            if (btnRecenterNav != null) btnRecenterNav.setText("FIT");
+            mapWebView.evaluateJavascript("fitRouteBounds();", null);
+            Toast.makeText(this, "Navigation: Full Route View", Toast.LENGTH_SHORT).show();
+        }
     }
 
     @Override
@@ -303,7 +403,7 @@ public class Dashboard2Activity extends AppCompatActivity
     }
 
     // ------------------------------------------------------------------
-    // Live GPS Location & Destination Routing
+    // Live GPS Location (Fused + GPS + Network + Passive)
     // ------------------------------------------------------------------
 
     private void startLocationUpdates() {
@@ -320,19 +420,39 @@ public class Dashboard2Activity extends AppCompatActivity
             return;
         }
         try {
+            if (Build.VERSION.SDK_INT >= 31 && locationManager.isProviderEnabled(LocationManager.FUSED_PROVIDER)) {
+                locationManager.requestLocationUpdates(LocationManager.FUSED_PROVIDER, 1500L, 3f, this);
+            }
             if (locationManager.isProviderEnabled(LocationManager.GPS_PROVIDER)) {
                 locationManager.requestLocationUpdates(LocationManager.GPS_PROVIDER, 1500L, 3f, this);
-                Location last = locationManager.getLastKnownLocation(LocationManager.GPS_PROVIDER);
-                if (last != null) onLocationChanged(last);
             }
             if (locationManager.isProviderEnabled(LocationManager.NETWORK_PROVIDER)) {
                 locationManager.requestLocationUpdates(LocationManager.NETWORK_PROVIDER, 3000L, 10f, this);
-                if (Double.isNaN(currLat)) {
-                    Location lastNet = locationManager.getLastKnownLocation(LocationManager.NETWORK_PROVIDER);
-                    if (lastNet != null) onLocationChanged(lastNet);
-                }
             }
+            refreshBestLastKnownLocation();
         } catch (SecurityException ignored) {}
+    }
+
+    private void refreshBestLastKnownLocation() {
+        if (locationManager == null) return;
+        String[] providers = (Build.VERSION.SDK_INT >= 31)
+                ? new String[]{LocationManager.FUSED_PROVIDER, LocationManager.GPS_PROVIDER,
+                LocationManager.NETWORK_PROVIDER, LocationManager.PASSIVE_PROVIDER}
+                : new String[]{LocationManager.GPS_PROVIDER,
+                LocationManager.NETWORK_PROVIDER, LocationManager.PASSIVE_PROVIDER};
+
+        Location best = null;
+        for (String p : providers) {
+            try {
+                Location loc = locationManager.getLastKnownLocation(p);
+                if (loc != null && (best == null || loc.getTime() > best.getTime())) {
+                    best = loc;
+                }
+            } catch (Exception ignored) {}
+        }
+        if (best != null) {
+            onLocationChanged(best);
+        }
     }
 
     private void stopLocationUpdates() {
@@ -355,11 +475,20 @@ public class Dashboard2Activity extends AppCompatActivity
     public void onLocationChanged(@NonNull Location loc) {
         currLat = loc.getLatitude();
         currLon = loc.getLongitude();
-        if (loc.hasBearing()) currBearing = loc.getBearing();
+        if (loc.hasBearing() && loc.getSpeed() > 0.8f) {
+            currBearing = loc.getBearing();
+        }
         pushLocationAndDestToMap();
+        updateActiveNavStep();
         updateMapBannerText();
-        if (!Double.isNaN(destLat) && (System.currentTimeMillis() - lastRouteFetchMs > 25_000L)) {
-            fetchDrivingRouteAsync();
+
+        if (!Double.isNaN(destLat)) {
+            long now = System.currentTimeMillis();
+            if (pendingRouteOnGps || (now - lastRouteFetchMs > 20_000L)) {
+                boolean fitFirst = pendingRouteOnGps;
+                pendingRouteOnGps = false;
+                fetchDrivingRouteAsync(fitFirst);
+            }
         }
     }
 
@@ -370,66 +499,251 @@ public class Dashboard2Activity extends AppCompatActivity
     private void pushLocationAndDestToMap() {
         if (!mapPageReady || mapWebView == null) return;
         if (!Double.isNaN(currLat) && !Double.isNaN(currLon)) {
-            String js = String.format(Locale.US, "updateCar(%.6f,%.6f,%.1f);", currLat, currLon, currBearing);
+            String js = String.format(Locale.US, "updateCar(%.6f,%.6f,%.1f,%s);",
+                    currLat, currLon, currBearing, followCarMode ? "true" : "false");
             mapWebView.evaluateJavascript(js, null);
         }
         if (!Double.isNaN(destLat) && !Double.isNaN(destLon)) {
-            String safeName = destName.replace("'", "");
-            String js = String.format(Locale.US, "setDest(%.6f,%.6f,'%s');", destLat, destLon, safeName);
+            String js = String.format(Locale.US, "setDest(%.6f,%.6f);", destLat, destLon);
             mapWebView.evaluateJavascript(js, null);
         }
     }
 
-    private void updateMapBannerText() {
-        if (tvMapBanner == null) return;
-        if (!Double.isNaN(destLat) && !Double.isNaN(currLat)) {
-            if (!Double.isNaN(lastRouteDistKm) && !Double.isNaN(lastRouteEtaMin)) {
-                tvMapBanner.setText(String.format(Locale.US, "%s • %.1f km (%.0f min)",
-                        shortName(destName), lastRouteDistKm, lastRouteEtaMin));
-            } else {
-                float[] res = new float[1];
-                Location.distanceBetween(currLat, currLon, destLat, destLon, res);
-                tvMapBanner.setText(String.format(Locale.US, "%s • %.1f km",
-                        shortName(destName), res[0] / 1000.0));
-            }
-        } else if (!Double.isNaN(currLat)) {
-            tvMapBanner.setText(String.format(Locale.US, "GPS %.4f, %.4f", currLat, currLon));
-        } else {
-            tvMapBanner.setText("GPS: Acquiring fix...");
-        }
-    }
-
-    private String shortName(String s) {
-        if (s == null || s.isEmpty()) return "Dest";
-        return s.length() > 14 ? s.substring(0, 14) + "…" : s;
-    }
+    // ------------------------------------------------------------------
+    // Multi-Option Destination Search Dialog (Live Suggestions + Picker)
+    // ------------------------------------------------------------------
 
     private void showDestinationDialog() {
-        LinearLayout box = new LinearLayout(this);
-        box.setOrientation(LinearLayout.VERTICAL);
-        box.setPadding(40, 20, 40, 10);
+        LinearLayout root = new LinearLayout(this);
+        root.setOrientation(LinearLayout.VERTICAL);
+        root.setPadding(36, 16, 36, 10);
+
+        LinearLayout searchRow = new LinearLayout(this);
+        searchRow.setOrientation(LinearLayout.HORIZONTAL);
 
         final EditText etDest = new EditText(this);
-        etDest.setHint("Enter destination (e.g., SG Highway, Ahmedabad)");
+        etDest.setHint("Search destination (e.g., SG Highway)");
         etDest.setSingleLine(true);
         if (!destName.isEmpty()) etDest.setText(destName);
-        box.addView(etDest);
+        etDest.setLayoutParams(new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
+        searchRow.addView(etDest);
 
-        AlertDialog.Builder b = new AlertDialog.Builder(this)
-                .setTitle("Navigate to Destination")
-                .setView(box)
-                .setPositiveButton("Set Route", (d, w) -> {
-                    String query = etDest.getText().toString().trim();
-                    if (!query.isEmpty()) {
-                        geocodeAndRouteAsync(query);
-                    }
-                })
-                .setNegativeButton("Cancel", null);
+        Button btnSearch = new Button(this);
+        btnSearch.setText("Search");
+        searchRow.addView(btnSearch);
+        root.addView(searchRow);
+
+        final TextView tvSearchStatus = new TextView(this);
+        tvSearchStatus.setText("Type 3+ characters to see matching places");
+        tvSearchStatus.setTextSize(12f);
+        tvSearchStatus.setTextColor(Color.parseColor("#64748B"));
+        tvSearchStatus.setPadding(4, 6, 4, 6);
+        root.addView(tvSearchStatus);
+
+        final List<PlaceOption> options = new ArrayList<>();
+        final List<String> displayRows = new ArrayList<>();
+        final ArrayAdapter<String> listAdapter = new ArrayAdapter<>(
+                this, android.R.layout.simple_list_item_1, displayRows);
+
+        final ListView listView = new ListView(this);
+        listView.setAdapter(listAdapter);
+        int listHeightPx = Math.round(165f * getResources().getDisplayMetrics().density);
+        listView.setLayoutParams(new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, listHeightPx));
+        root.addView(listView);
+
+        AlertDialog.Builder builder = new AlertDialog.Builder(this)
+                .setTitle("Select Destination")
+                .setView(root)
+                .setNegativeButton("Close", null);
 
         if (!Double.isNaN(destLat)) {
-            b.setNeutralButton("Clear / Google Maps", (d, w) -> showDestinationOptions());
+            builder.setNeutralButton("Clear / Google Maps", (d, w) -> showDestinationOptions());
         }
-        b.show();
+
+        final AlertDialog dialog = builder.create();
+        if (dialog.getWindow() != null) {
+            dialog.getWindow().setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE);
+        }
+
+        final Runnable[] pendingDebounce = new Runnable[1];
+        final Runnable triggerSearch = () -> {
+            String q = etDest.getText().toString().trim();
+            if (q.length() < 2) {
+                tvSearchStatus.setText("Enter at least 2 characters to search");
+                return;
+            }
+            int seq = searchSeq.incrementAndGet();
+            tvSearchStatus.setText("Searching places for \"" + q + "\"...");
+            searchPlaceOptionsAsync(q, seq, foundList -> {
+                if (seq != searchSeq.get() || !dialog.isShowing()) return;
+                options.clear();
+                displayRows.clear();
+                options.addAll(foundList);
+                for (PlaceOption p : foundList) {
+                    displayRows.add(p.displayLabel);
+                }
+                listAdapter.notifyDataSetChanged();
+                if (foundList.isEmpty()) {
+                    tvSearchStatus.setText("No matches found. Try adding city name (e.g., Ahmedabad).");
+                } else {
+                    tvSearchStatus.setText("Found " + foundList.size() + " options — tap one to start navigation:");
+                }
+            });
+        };
+
+        btnSearch.setOnClickListener(v -> {
+            if (pendingDebounce[0] != null) uiHandler.removeCallbacks(pendingDebounce[0]);
+            triggerSearch.run();
+        });
+
+        etDest.addTextChangedListener(new TextWatcher() {
+            @Override public void beforeTextChanged(CharSequence s, int start, int count, int after) {}
+            @Override public void onTextChanged(CharSequence s, int start, int before, int count) {}
+            @Override
+            public void afterTextChanged(Editable s) {
+                if (pendingDebounce[0] != null) uiHandler.removeCallbacks(pendingDebounce[0]);
+                String text = s.toString().trim();
+                if (text.length() >= 3) {
+                    pendingDebounce[0] = triggerSearch;
+                    uiHandler.postDelayed(triggerSearch, 550L);
+                }
+            }
+        });
+
+        listView.setOnItemClickListener((parent, view, position, id) -> {
+            if (position < 0 || position >= options.size()) return;
+            PlaceOption chosen = options.get(position);
+            dialog.dismiss();
+            selectDestinationAndStartNav(chosen);
+        });
+
+        dialog.show();
+        if (!etDest.getText().toString().trim().isEmpty()) {
+            triggerSearch.run();
+        }
+    }
+
+    private interface PlaceResultsCallback {
+        void onResults(List<PlaceOption> results);
+    }
+
+    private void searchPlaceOptionsAsync(final String query, final int seq, final PlaceResultsCallback callback) {
+        ioExecutor.execute(() -> {
+            List<PlaceOption> results = new ArrayList<>();
+            // 1. Primary: OpenStreetMap Nominatim (up to 8 results biased near current GPS)
+            try {
+                StringBuilder urlSb = new StringBuilder(
+                        "https://nominatim.openstreetmap.org/search?format=json&addressdetails=1&limit=8&q=")
+                        .append(URLEncoder.encode(query, "UTF-8"));
+                if (!Double.isNaN(currLat) && !Double.isNaN(currLon)) {
+                    double dLon = 0.6, dLat = 0.6;
+                    urlSb.append(String.format(Locale.US, "&viewbox=%.4f,%.4f,%.4f,%.4f",
+                            currLon - dLon, currLat + dLat, currLon + dLon, currLat - dLat));
+                }
+                JSONArray arr = new JSONArray(httpGet(urlSb.toString()));
+                for (int i = 0; i < arr.length(); i++) {
+                    JSONObject o = arr.getJSONObject(i);
+                    double lat = o.getDouble("lat");
+                    double lon = o.getDouble("lon");
+                    String full = o.optString("display_name", query);
+                    String[] parts = full.split(",");
+                    String title = parts.length > 0 ? parts[0].trim() : query;
+                    String sub = buildCompactAddress(parts);
+                    String distTag = formatDistanceTag(lat, lon);
+                    String label = title + (sub.isEmpty() ? "" : "\n" + sub) + distTag;
+                    results.add(new PlaceOption(title, label, lat, lon));
+                }
+            } catch (Exception ignored) {}
+
+            // 2. Fallback: Android Geocoder (up to 6 matches) if Nominatim returns empty
+            if (results.isEmpty() && Geocoder.isPresent()) {
+                try {
+                    Geocoder geo = new Geocoder(this, Locale.getDefault());
+                    List<Address> list = geo.getFromLocationName(query, 6);
+                    if (list != null) {
+                        for (Address a : list) {
+                            double lat = a.getLatitude();
+                            double lon = a.getLongitude();
+                            String line0 = a.getAddressLine(0);
+                            String title = (a.getFeatureName() != null && !a.getFeatureName().isEmpty())
+                                    ? a.getFeatureName() : query;
+                            String label = (line0 != null ? line0 : title) + formatDistanceTag(lat, lon);
+                            results.add(new PlaceOption(title, label, lat, lon));
+                        }
+                    }
+                } catch (Exception ignored) {}
+            }
+
+            uiHandler.post(() -> {
+                if (seq == searchSeq.get()) {
+                    callback.onResults(results);
+                }
+            });
+        });
+    }
+
+    private String buildCompactAddress(String[] parts) {
+        StringBuilder sb = new StringBuilder();
+        int max = Math.min(parts.length, 4);
+        for (int i = 1; i < max; i++) {
+            String p = parts[i].trim();
+            if (!p.isEmpty()) {
+                if (sb.length() > 0) sb.append(", ");
+                sb.append(p);
+            }
+        }
+        return sb.toString();
+    }
+
+    private String formatDistanceTag(double lat, double lon) {
+        if (Double.isNaN(currLat) || Double.isNaN(currLon)) return "";
+        float[] res = new float[1];
+        Location.distanceBetween(currLat, currLon, lat, lon, res);
+        return String.format(Locale.US, "  (%.1f km)", res[0] / 1000.0);
+    }
+
+    private void selectDestinationAndStartNav(PlaceOption chosen) {
+        destName = chosen.shortTitle;
+        destLat = chosen.lat;
+        destLon = chosen.lon;
+        lastRouteFetchMs = 0L;
+        lastRouteDistKm = Double.NaN;
+        lastRouteEtaMin = Double.NaN;
+        lastRouteCoordsJson = null;
+        navSteps.clear();
+        currentStepIdx = 0;
+        followCarMode = false; // Show full route overview first
+        if (btnRecenterNav != null) btnRecenterNav.setText("FIT");
+
+        state.rightDialTelemetryMode = false;
+        if (mapContainer != null) mapContainer.setVisibility(View.VISIBLE);
+        clusterView.updateData(state);
+
+        persistState();
+
+        if (Double.isNaN(currLat)) {
+            refreshBestLastKnownLocation();
+        }
+
+        if (mapPageReady && mapWebView != null) {
+            mapWebView.evaluateJavascript(
+                    String.format(Locale.US, "focusDestination(%.6f,%.6f);", destLat, destLon), null);
+        }
+
+        if (Double.isNaN(currLat)) {
+            pendingRouteOnGps = true;
+            tvMapBanner.setText("Waiting GPS for route...");
+            if (tvMapEta != null) {
+                tvMapEta.setText("Dest: " + shortName(destName));
+                tvMapEta.setVisibility(View.VISIBLE);
+            }
+            Toast.makeText(this, "Destination set: " + destName + " (waiting for GPS fix)", Toast.LENGTH_LONG).show();
+        } else {
+            pendingRouteOnGps = false;
+            tvMapBanner.setText("Calculating route...");
+            fetchDrivingRouteAsync(true);
+        }
     }
 
     private void showDestinationOptions() {
@@ -451,6 +765,12 @@ public class Dashboard2Activity extends AppCompatActivity
                 destLon = Double.NaN;
                 lastRouteDistKm = Double.NaN;
                 lastRouteEtaMin = Double.NaN;
+                lastRouteCoordsJson = null;
+                navSteps.clear();
+                currentStepIdx = 0;
+                pendingRouteOnGps = false;
+                followCarMode = true;
+                if (btnRecenterNav != null) btnRecenterNav.setText("NAV");
                 persistState();
                 if (mapPageReady) mapWebView.evaluateJavascript("clearRoute();", null);
                 updateMapBannerText();
@@ -458,97 +778,201 @@ public class Dashboard2Activity extends AppCompatActivity
         }).show();
     }
 
-    private void geocodeAndRouteAsync(final String query) {
-        tvMapBanner.setText("Searching: " + shortName(query));
-        ioExecutor.execute(() -> {
-            double foundLat = Double.NaN;
-            double foundLon = Double.NaN;
-            try {
-                if (Geocoder.isPresent()) {
-                    Geocoder geo = new Geocoder(this, Locale.getDefault());
-                    List<Address> list = geo.getFromLocationName(query, 1);
-                    if (list != null && !list.isEmpty()) {
-                        foundLat = list.get(0).getLatitude();
-                        foundLon = list.get(0).getLongitude();
-                    }
-                }
-                if (Double.isNaN(foundLat)) {
-                    String urlStr = "https://nominatim.openstreetmap.org/search?format=json&limit=1&q="
-                            + URLEncoder.encode(query, "UTF-8");
-                    JSONArray arr = new JSONArray(httpGet(urlStr));
-                    if (arr.length() > 0) {
-                        JSONObject first = arr.getJSONObject(0);
-                        foundLat = first.getDouble("lat");
-                        foundLon = first.getDouble("lon");
-                    }
-                }
-            } catch (Exception ignored) {}
+    // ------------------------------------------------------------------
+    // OSRM Turn-by-Turn Route Fetching (Dual Endpoint + Direct Fallback)
+    // ------------------------------------------------------------------
 
-            final double fLat = foundLat;
-            final double fLon = foundLon;
-            uiHandler.post(() -> {
-                if (Double.isNaN(fLat)) {
-                    Toast.makeText(this, "Destination not found: " + query, Toast.LENGTH_LONG).show();
-                    updateMapBannerText();
-                    return;
-                }
-                destName = query;
-                destLat = fLat;
-                destLon = fLon;
-                lastRouteFetchMs = 0L;
-                persistState();
-                pushLocationAndDestToMap();
-                updateMapBannerText();
-                fetchDrivingRouteAsync();
-            });
-        });
-    }
-
-    private void fetchDrivingRouteAsync() {
+    private void fetchDrivingRouteAsync(final boolean fitRouteNow) {
         if (Double.isNaN(currLat) || Double.isNaN(destLat)) return;
         lastRouteFetchMs = System.currentTimeMillis();
         final double sLat = currLat, sLon = currLon, dLat = destLat, dLon = destLon;
 
         ioExecutor.execute(() -> {
+            String[] endpoints = {
+                String.format(Locale.US,
+                        "https://router.project-osrm.org/route/v1/driving/%.6f,%.6f;%.6f,%.6f?overview=full&geometries=geojson&steps=true",
+                        sLon, sLat, dLon, dLat),
+                String.format(Locale.US,
+                        "https://routing.openstreetmap.de/routed-car/route/v1/driving/%.6f,%.6f;%.6f,%.6f?overview=full&geometries=geojson&steps=true",
+                        sLon, sLat, dLon, dLat)
+            };
+
+            JSONObject routeObj = null;
+            for (String ep : endpoints) {
+                try {
+                    JSONObject root = new JSONObject(httpGet(ep));
+                    JSONArray routes = root.optJSONArray("routes");
+                    if (routes != null && routes.length() > 0) {
+                        routeObj = routes.getJSONObject(0);
+                        break;
+                    }
+                } catch (Exception ignored) {}
+            }
+
+            if (routeObj == null) {
+                uiHandler.post(() -> {
+                    float[] direct = new float[1];
+                    Location.distanceBetween(sLat, sLon, dLat, dLon, direct);
+                    lastRouteDistKm = direct[0] / 1000.0;
+                    lastRouteEtaMin = Double.NaN;
+                    if (mapPageReady && mapWebView != null) {
+                        mapWebView.evaluateJavascript(
+                                String.format(Locale.US, "setDest(%.6f,%.6f);setFallbackLine(%.6f,%.6f,%.6f,%.6f);",
+                                        dLat, dLon, sLat, sLon, dLat, dLon), null);
+                    }
+                    updateMapBannerText();
+                });
+                return;
+            }
+
             try {
-                String urlStr = String.format(Locale.US,
-                        "https://router.project-osrm.org/route/v1/driving/%.6f,%.6f;%.6f,%.6f?overview=full&geometries=geojson",
-                        sLon, sLat, dLon, dLat);
-                JSONObject root = new JSONObject(httpGet(urlStr));
-                JSONArray routes = root.optJSONArray("routes");
-                if (routes == null || routes.length() == 0) return;
-                JSONObject route = routes.getJSONObject(0);
-                final double distKm = route.getDouble("distance") / 1000.0;
-                final double etaMin = route.getDouble("duration") / 60.0;
-                JSONArray coords = route.getJSONObject("geometry").getJSONArray("coordinates");
+                final double distKm = routeObj.getDouble("distance") / 1000.0;
+                final double etaMin = routeObj.getDouble("duration") / 60.0;
+                JSONArray coords = routeObj.getJSONObject("geometry").getJSONArray("coordinates");
 
                 JSONArray leafletPts = new JSONArray();
                 for (int i = 0; i < coords.length(); i++) {
                     JSONArray c = coords.getJSONArray(i);
                     JSONArray pt = new JSONArray();
-                    pt.put(c.getDouble(1)); // lat
-                    pt.put(c.getDouble(0)); // lon
+                    pt.put(c.getDouble(1));
+                    pt.put(c.getDouble(0));
                     leafletPts.put(pt);
                 }
                 final String coordsJson = leafletPts.toString();
 
+                final List<NavStep> parsedSteps = new ArrayList<>();
+                JSONArray legs = routeObj.optJSONArray("legs");
+                if (legs != null && legs.length() > 0) {
+                    JSONArray steps = legs.getJSONObject(0).optJSONArray("steps");
+                    if (steps != null) {
+                        for (int i = 0; i < steps.length(); i++) {
+                            JSONObject st = steps.getJSONObject(i);
+                            JSONObject man = st.optJSONObject("maneuver");
+                            if (man == null) continue;
+                            JSONArray locArr = man.optJSONArray("location");
+                            if (locArr == null || locArr.length() < 2) continue;
+                            double mLon = locArr.getDouble(0);
+                            double mLat = locArr.getDouble(1);
+                            String type = man.optString("type", "continue");
+                            String mod = man.optString("modifier", "straight");
+                            String road = st.optString("name", "");
+                            parsedSteps.add(new NavStep(maneuverArrow(type, mod),
+                                    maneuverLabel(type, mod), road, mLat, mLon));
+                        }
+                    }
+                }
+
                 uiHandler.post(() -> {
                     lastRouteDistKm = distKm;
                     lastRouteEtaMin = etaMin;
-                    updateMapBannerText();
+                    lastRouteCoordsJson = coordsJson;
+                    navSteps.clear();
+                    navSteps.addAll(parsedSteps);
+                    currentStepIdx = (navSteps.size() > 1) ? 1 : 0;
+
                     if (mapPageReady && mapWebView != null) {
-                        mapWebView.evaluateJavascript("setRoute('" + coordsJson + "');", null);
+                        mapWebView.evaluateJavascript(
+                                String.format(Locale.US, "setDest(%.6f,%.6f);", dLat, dLon)
+                                        + "setRoute(" + coordsJson + "," + (fitRouteNow ? "true" : "false") + ");",
+                                null);
                     }
+                    updateActiveNavStep();
+                    updateMapBannerText();
                 });
             } catch (Exception ignored) {}
         });
     }
 
+    private void updateActiveNavStep() {
+        if (navSteps.isEmpty() || Double.isNaN(currLat)) return;
+        float[] dist = new float[1];
+        while (currentStepIdx < navSteps.size() - 1) {
+            NavStep step = navSteps.get(currentStepIdx);
+            Location.distanceBetween(currLat, currLon, step.lat, step.lon, dist);
+            if (dist[0] < 35f) {
+                currentStepIdx++;
+            } else {
+                break;
+            }
+        }
+    }
+
+    private void updateMapBannerText() {
+        if (tvMapBanner == null) return;
+        if (!Double.isNaN(destLat) && !Double.isNaN(currLat)) {
+            if (!navSteps.isEmpty() && currentStepIdx < navSteps.size()) {
+                NavStep next = navSteps.get(currentStepIdx);
+                float[] d = new float[1];
+                Location.distanceBetween(currLat, currLon, next.lat, next.lon, d);
+                String distStr = (d[0] >= 1000f)
+                        ? String.format(Locale.US, "%.1fkm", d[0] / 1000f)
+                        : String.format(Locale.US, "%dm", Math.round(d[0] / 10f) * 10);
+                String roadSuffix = (next.roadName != null && !next.roadName.isEmpty())
+                        ? " · " + shortName(next.roadName) : "";
+                tvMapBanner.setText(next.arrow + " " + next.action + " " + distStr + roadSuffix);
+            } else {
+                tvMapBanner.setText("Nav: " + shortName(destName));
+            }
+
+            if (tvMapEta != null) {
+                if (!Double.isNaN(lastRouteDistKm) && !Double.isNaN(lastRouteEtaMin)) {
+                    tvMapEta.setText(String.format(Locale.US, "%.1f km • %.0f min • %s",
+                            lastRouteDistKm, lastRouteEtaMin, shortName(destName)));
+                } else {
+                    float[] res = new float[1];
+                    Location.distanceBetween(currLat, currLon, destLat, destLon, res);
+                    tvMapEta.setText(String.format(Locale.US, "%.1f km • %s",
+                            res[0] / 1000.0, shortName(destName)));
+                }
+                tvMapEta.setVisibility(View.VISIBLE);
+            }
+        } else if (!Double.isNaN(currLat)) {
+            tvMapBanner.setText(String.format(Locale.US, "GPS %.4f, %.4f", currLat, currLon));
+            if (tvMapEta != null) tvMapEta.setVisibility(View.GONE);
+        } else {
+            tvMapBanner.setText(Double.isNaN(destLat) ? "GPS: Acquiring fix..." : "Waiting GPS for route...");
+            if (tvMapEta != null) {
+                if (!Double.isNaN(destLat)) {
+                    tvMapEta.setText("Dest: " + shortName(destName));
+                    tvMapEta.setVisibility(View.VISIBLE);
+                } else {
+                    tvMapEta.setVisibility(View.GONE);
+                }
+            }
+        }
+    }
+
+    private String maneuverArrow(String type, String modifier) {
+        if ("arrive".equals(type)) return "★";
+        if ("roundabout".equals(type) || "rotary".equals(type)) return "↻";
+        if (modifier.contains("uturn")) return "↶";
+        if (modifier.contains("left")) return "↰";
+        if (modifier.contains("right")) return "↱";
+        return "↑";
+    }
+
+    private String maneuverLabel(String type, String modifier) {
+        if ("arrive".equals(type)) return "Arrive";
+        if ("roundabout".equals(type) || "rotary".equals(type)) return "Roundabout";
+        if (modifier.contains("uturn")) return "U-turn";
+        if (modifier.contains("slight left")) return "Keep L";
+        if (modifier.contains("slight right")) return "Keep R";
+        if (modifier.contains("left")) return "Left";
+        if (modifier.contains("right")) return "Right";
+        return "Straight";
+    }
+
+    private String shortName(String s) {
+        if (s == null || s.isEmpty()) return "Dest";
+        return s.length() > 14 ? s.substring(0, 14) + "…" : s;
+    }
+
     private String httpGet(String urlStr) throws Exception {
         HttpURLConnection conn = (HttpURLConnection) new URL(urlStr).openConnection();
-        conn.setConnectTimeout(6000);
-        conn.setReadTimeout(6000);
+        conn.setConnectTimeout(7000);
+        conn.setReadTimeout(7000);
         conn.setRequestProperty("User-Agent", "AltoOBD2-Android/1.0");
+        conn.setRequestProperty("Accept", "application/json");
         try (BufferedReader br = new BufferedReader(new InputStreamReader(conn.getInputStream()))) {
             StringBuilder sb = new StringBuilder();
             String line;
@@ -585,7 +1009,6 @@ public class Dashboard2Activity extends AppCompatActivity
                 || st == ElmProt.STAT.UNDEFINED);
         long silentMs = (lastPacketMs > 0L) ? (nowMs - lastPacketMs) : 0L;
 
-        // Stage 2: Link dropped or silent > 14s -> full Bluetooth reconnect
         if (linkDown || silentMs >= STALE_BT_RECONNECT_MS) {
             state.connected = false;
             state.elmStatus = "RECONNECTING";
@@ -597,7 +1020,6 @@ public class Dashboard2Activity extends AppCompatActivity
             return;
         }
 
-        // Stage 1: Socket open but frozen > 6s -> kick ELM327 PID loop
         if (silentMs >= STALE_SOFT_RESET_MS && (nowMs - lastSoftKickMs >= STALE_SOFT_RESET_MS)) {
             lastSoftKickMs = nowMs;
             state.elmStatus = "STALLED";
@@ -712,7 +1134,6 @@ public class Dashboard2Activity extends AppCompatActivity
             state.gear = estimateAltoGear(state.speedKmh, state.rpm);
             state.ecoScore = computeEcoScore(state.rpm, state.throttlePct, state.engineLoadPct);
 
-            // Only accumulate trip distance & fuel while OBD packets are actively arriving
             if (dataFresh && lastSampleMs > 0L) {
                 long dtMs = nowMs - lastSampleMs;
                 if (dtMs > 0L && dtMs <= MAX_GAP_MS) {

@@ -11,7 +11,7 @@
         android:layout_width="match_parent"
         android:layout_height="match_parent" />
 
-    <!-- Circular Live GPS Map Overlay positioned dynamically inside the Right Dial -->
+    <!-- Circular Live GPS Map & Navigation Overlay inside the Right Dial -->
     <FrameLayout
         android:id="@+id/right_map_container"
         android:layout_width="200dp"
@@ -23,26 +23,52 @@
             android:layout_width="match_parent"
             android:layout_height="match_parent" />
 
-        <!-- Top Live GPS / Destination Distance & ETA Banner -->
-        <TextView
-            android:id="@+id/tv_map_banner"
-            android:layout_width="wrap_content"
+        <!-- Top Turn-by-Turn Instruction & ETA Stack -->
+        <LinearLayout
+            android:layout_width="match_parent"
             android:layout_height="wrap_content"
             android:layout_gravity="top|center_horizontal"
+            android:layout_marginStart="22dp"
             android:layout_marginTop="10dp"
-            android:background="#CC111827"
-            android:ellipsize="end"
-            android:maxLines="1"
-            android:paddingStart="10dp"
-            android:paddingTop="3dp"
-            android:paddingEnd="10dp"
-            android:paddingBottom="3dp"
-            android:text="GPS: Waiting..."
-            android:textColor="#4ADE80"
-            android:textSize="11sp"
-            android:textStyle="bold" />
+            android:layout_marginEnd="22dp"
+            android:gravity="center_horizontal"
+            android:orientation="vertical">
 
-        <!-- Bottom Action Buttons: Enter Destination + Toggle Live ECU View -->
+            <TextView
+                android:id="@+id/tv_map_banner"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:background="#DD0F172A"
+                android:ellipsize="end"
+                android:maxLines="1"
+                android:paddingStart="10dp"
+                android:paddingTop="3dp"
+                android:paddingEnd="10dp"
+                android:paddingBottom="3dp"
+                android:text="GPS: Waiting..."
+                android:textColor="#4ADE80"
+                android:textSize="11sp"
+                android:textStyle="bold" />
+
+            <TextView
+                android:id="@+id/tv_map_eta"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="2dp"
+                android:background="#CC111827"
+                android:ellipsize="end"
+                android:maxLines="1"
+                android:paddingStart="8dp"
+                android:paddingTop="2dp"
+                android:paddingEnd="8dp"
+                android:paddingBottom="2dp"
+                android:textColor="#38D4F5"
+                android:textSize="10sp"
+                android:textStyle="bold"
+                android:visibility="gone" />
+        </LinearLayout>
+
+        <!-- Bottom Action Buttons: Search Destination, Follow/Fit Route, Toggle ECU -->
         <LinearLayout
             android:layout_width="wrap_content"
             android:layout_height="wrap_content"
@@ -54,17 +80,34 @@
                 android:id="@+id/btn_set_dest"
                 android:layout_width="wrap_content"
                 android:layout_height="wrap_content"
-                android:layout_marginEnd="6dp"
-                android:background="#DD0284C7"
+                android:layout_marginEnd="5dp"
+                android:background="#EE0284C7"
                 android:clickable="true"
                 android:focusable="true"
-                android:paddingStart="10dp"
+                android:paddingStart="9dp"
                 android:paddingTop="4dp"
-                android:paddingEnd="10dp"
+                android:paddingEnd="9dp"
                 android:paddingBottom="4dp"
                 android:text="DEST"
                 android:textColor="#FFFFFF"
-                android:textSize="11sp"
+                android:textSize="10sp"
+                android:textStyle="bold" />
+
+            <TextView
+                android:id="@+id/btn_recenter_nav"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:layout_marginEnd="5dp"
+                android:background="#DD15803D"
+                android:clickable="true"
+                android:focusable="true"
+                android:paddingStart="8dp"
+                android:paddingTop="4dp"
+                android:paddingEnd="8dp"
+                android:paddingBottom="4dp"
+                android:text="NAV"
+                android:textColor="#FFFFFF"
+                android:textSize="10sp"
                 android:textStyle="bold" />
 
             <TextView
@@ -74,13 +117,13 @@
                 android:background="#DD1E293B"
                 android:clickable="true"
                 android:focusable="true"
-                android:paddingStart="10dp"
+                android:paddingStart="9dp"
                 android:paddingTop="4dp"
-                android:paddingEnd="10dp"
+                android:paddingEnd="9dp"
                 android:paddingBottom="4dp"
                 android:text="ECU"
                 android:textColor="#38D4F5"
-                android:textSize="11sp"
+                android:textSize="10sp"
                 android:textStyle="bold" />
         </LinearLayout>
     </FrameLayout>
