@@ -7,10 +7,10 @@ jobs:
   verify-and-build:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@v4
 
       - name: Set up JDK 17
-        uses: actions/setup-java@v6
+        uses: actions/setup-java@v4
         with:
           java-version: '17'
           distribution: 'temurin'
@@ -18,7 +18,7 @@ jobs:
       - name: Grant execute permission for gradlew
         run: chmod +x gradlew
 
-      - name: Run Unit Tests & Lint
+      - name: Run Unit Tests, Lint & Build Debug APK
         run: ./gradlew :androbd:testDebugUnitTest :androbd:lintDebug :androbd:assembleDebug --stacktrace
 
       - name: Enable KVM for Android Emulator
@@ -26,6 +26,58 @@ jobs:
           echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
           sudo udevadm control --reload-rules
           sudo udevadm trigger --name-match=kvm
+
+      - name: Prepare Emulator Smoke Test Script
+        run: |
+          cat << 'EOF' > smoke_test.sh
+          #!/usr/bin/env bash
+          set -euo pipefail
+
+          adb wait-for-device
+          adb root >/dev/null 2>&1 || true
+          sleep 2
+          adb wait-for-device
+          adb logcat -c
+
+          adb install -r androbd/build/outputs/apk/debug/androbd-debug.apk
+
+          PKG=$(adb shell pm list packages | tr -d '\r' | sed 's/^package://' | grep -i -E 'androbd|altoobd' | head -n 1 || true)
+          if [ -z "$PKG" ]; then
+            echo "ERROR: Installed AndrOBD package not found!"
+            adb shell pm list packages
+            exit 1
+          fi
+          echo "Detected installed package: $PKG"
+
+          # Grant location permissions so Dashboard 2 GPS/Map initializes cleanly
+          adb shell pm grant "$PKG" android.permission.ACCESS_FINE_LOCATION >/dev/null 2>&1 || true
+          adb shell pm grant "$PKG" android.permission.ACCESS_COARSE_LOCATION >/dev/null 2>&1 || true
+
+          # Launch MainActivity, Dashboard 1, and Dashboard 2 using full class names
+          adb shell am start -W -n "$PKG/com.fr3ts0n.ecu.gui.androbd.MainActivity"
+          sleep 4
+          adb shell am start -W -n "$PKG/com.fr3ts0n.ecu.gui.androbd.FuelRpmDashboardActivity"
+          sleep 3
+          adb shell am start -W -n "$PKG/com.fr3ts0n.ecu.gui.androbd.Dashboard2Activity"
+          sleep 4
+
+          # Verify app process is alive and had no fatal exceptions
+          if adb logcat -d | grep -A 3 "FATAL EXCEPTION" | grep -q "$PKG"; then
+            echo "CRASH DETECTED in $PKG!"
+            adb logcat -d | grep -A 35 "FATAL EXCEPTION" | tail -n 80
+            exit 1
+          fi
+
+          PID=$(adb shell pidof "$PKG" | tr -d '\r' || true)
+          if [ -z "$PID" ]; then
+            echo "ERROR: App process $PKG is not running after launching Dashboard2Activity!"
+            adb logcat -d *:E | tail -n 80
+            exit 1
+          fi
+
+          echo "Emulator smoke test PASSED! Package $PKG is running cleanly (PID: $PID)."
+          EOF
+          chmod +x smoke_test.sh
 
       - name: Boot Android Emulator & Smoke-Test Dashboards
         uses: reactivecircus/android-emulator-runner@v2
@@ -35,22 +87,10 @@ jobs:
           arch: x86_64
           profile: pixel_6
           emulator-options: -no-window -gpu swiftshader_indirect -no-audio -no-boot-anim
-          script: |
-            adb install -r androbd/build/outputs/apk/debug/androbd-debug.apk
-            adb shell am start -n com.fr3ts0n.ecu.gui.androbd/.MainActivity
-            sleep 4
-            adb shell am start -n com.fr3ts0n.ecu.gui.androbd/.FuelRpmDashboardActivity
-            sleep 3
-            adb shell am start -n com.fr3ts0n.ecu.gui.androbd/.Dashboard2Activity
-            sleep 4
-            if adb logcat -d | grep -q "FATAL EXCEPTION"; then
-              adb logcat -d *:E | tail -n 80
-              exit 1
-            fi
-            echo "Emulator smoke test PASSED with 0 crashes!"
+          script: bash smoke_test.sh
 
       - name: Upload Verified Debug APK
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@v4
         with:
           name: androbd-alto800-emulator-verified-debug
           path: androbd/build/outputs/apk/debug/androbd-debug.apk
