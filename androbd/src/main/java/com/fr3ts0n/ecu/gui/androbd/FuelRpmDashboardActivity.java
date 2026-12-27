@@ -709,11 +709,6 @@ public class FuelRpmDashboardActivity extends AppCompatActivity {
             alertMonitor.release();
         }
         uiHandler.removeCallbacks(refreshTask);
-        detachPvListeners();
-        if (fixedPidsApplied) {
-            ObdProt.resetFixedPid();
-            fixedPidsApplied = false;
-        }
     }
 
     private void switchFuelMode(SelectedFuel next) {
