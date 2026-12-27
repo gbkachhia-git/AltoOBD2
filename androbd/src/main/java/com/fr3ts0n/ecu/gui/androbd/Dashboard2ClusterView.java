@@ -31,10 +31,18 @@ public class Dashboard2ClusterView extends View {
         void onOdometerClicked();
         void onRightDialClicked();
         void onObdPillClicked();
+		onAlertLimitClicked();
         void onRightDialBoundsChanged(float cx, float cy, float innerR);
     }
 
     public static class ClusterData {
+		public boolean speedWarningActive = false;
+        public boolean rpmWarningActive = false;
+        public boolean speedAlertEnabled = true;
+        public boolean rpmAlertEnabled = true;
+        public int speedLimitKmh = 80;
+        public int rpmLimit = 3500;
+        public boolean soundEnabled = true;
         public boolean connected = false;
         public String elmStatus = "OFFLINE";
         public int rxCount = 0;
@@ -90,6 +98,8 @@ public class Dashboard2ClusterView extends View {
     private final RectF hitTripPod = new RectF();
     private final RectF hitOdoBox = new RectF();
     private final RectF hitObdPill = new RectF();
+	private final RectF hitLimitChip = new RectF();
+    private final RectF hitSpeedBox = new RectF();
 
     private final SimpleDateFormat dateFmt = new SimpleDateFormat("dd/MM/yyyy", Locale.US);
     private final SimpleDateFormat timeFmt = new SimpleDateFormat("HH:mm", Locale.US);
@@ -145,6 +155,11 @@ public class Dashboard2ClusterView extends View {
             float y = event.getY();
             if (hitObdPill.contains(x, y)) {
                 listener.onObdPillClicked();
+                performClick();
+                return true;
+            }
+			if (hitLimitChip.contains(x, y) || hitSpeedBox.contains(x, y)) {
+                listener.onAlertLimitClicked();
                 performClick();
                 return true;
             }
@@ -304,7 +319,7 @@ public class Dashboard2ClusterView extends View {
         // Left warning & fuel chips
         float iconY = topH * 0.54f;
         float iconStep = w * 0.043f;
-        float startX = w * 0.075f;
+        float startX = w * 0.045f;
         float iconSz = topH * 0.34f;
 
         boolean lowBatt = data.connected && data.batteryV > 1.0 && data.batteryV < 12.1;
@@ -318,6 +333,16 @@ public class Dashboard2ClusterView extends View {
         drawWarningChip(canvas, startX + iconStep * 3, iconY, iconSz, "TMP", overheat ? COL_REDLINE : 0xFF334155);
         drawWarningChip(canvas, startX + iconStep * 4, iconY, iconSz, "PET", !data.isCngMode ? COL_CYAN : 0xFF334155);
         drawWarningChip(canvas, startX + iconStep * 5, iconY, iconSz, "CNG", data.isCngMode ? COL_CNG_GREEN : 0xFF334155);
+		
+		boolean anyAlert = data.speedWarningActive || data.rpmWarningActive;
+        int limColor = anyAlert ? COL_REDLINE
+                : ((data.speedAlertEnabled || data.rpmAlertEnabled)
+                    ? (data.soundEnabled ? COL_AMBER : COL_DIM_TEXT)
+                    : 0xFF334155);
+        float limCx = startX + iconStep * 6;
+        hitLimitChip.set(limCx - iconSz * 1.25f, iconY - iconSz * 0.85f,
+                limCx + iconSz * 1.25f, iconY + iconSz * 0.85f);
+        drawWarningChip(canvas, limCx, iconY, iconSz, "LIM", limColor);
 
         // Right Date, Time & Tappable OBD-II Status Pill
         Date now = new Date();
@@ -522,7 +547,8 @@ public class Dashboard2ClusterView extends View {
         float startAngle = 135f;
         float sweepAngle = 270f;
 
-        int themeGlow = data.isCngMode ? COL_CNG_GREEN : COL_CYAN;
+        boolean anyAlert = data.speedWarningActive || data.rpmWarningActive;
+        int themeGlow = anyAlert ? COL_REDLINE : (data.isCngMode ? COL_CNG_GREEN : COL_CYAN);
         float ringR = innerR * 0.60f;
         tmpRect.set(cx - ringR, cy - ringR, cx + ringR, cy + ringR);
         pGlow.setColor((themeGlow & 0x00FFFFFF) | 0x44000000);
@@ -570,7 +596,17 @@ public class Dashboard2ClusterView extends View {
                 canvas.drawText(String.valueOf(label), nx, ny, pText);
             }
         }
-
+		if (data.rpmAlertEnabled && data.rpmLimit >= 1500 && data.rpmLimit <= 8000) {
+            double limRad = Math.toRadians(startAngle + (data.rpmLimit / 8000.0) * sweepAngle);
+            pStroke.setColor(COL_AMBER);
+            pStroke.setStrokeWidth(5f);
+            canvas.drawLine(
+                    (float) (cx + Math.cos(limRad) * (tickOuterR - innerR * 0.14f)),
+                    (float) (cy + Math.sin(limRad) * (tickOuterR - innerR * 0.14f)),
+                    (float) (cx + Math.cos(limRad) * tickOuterR),
+                    (float) (cy + Math.sin(limRad) * tickOuterR),
+                    pStroke);
+        }
         // Interactive Petrol / CNG Mode Pills
         pText.setColor(COL_DIM_TEXT);
         pText.setTextSize(innerR * 0.068f);
@@ -604,13 +640,26 @@ public class Dashboard2ClusterView extends View {
         canvas.drawText(data.isCngMode ? "[CNG MODE ACTIVE - EST]" : "[PETROL MODE ACTIVE]",
                 cx, pillTop + pillH + innerR * 0.085f, pText);
 
-        // Large Digital Speed
-        pText.setColor(COL_WHITE);
+        // Large Digital Speed (turns RED on overspeed; tap to edit limits)
+        hitSpeedBox.set(cx - innerR * 0.36f, cy - innerR * 0.14f, cx + innerR * 0.36f, cy + innerR * 0.27f);
+        pText.setColor(data.speedWarningActive ? COL_REDLINE : COL_WHITE);
         pText.setTextSize(innerR * 0.33f);
         canvas.drawText(String.format(Locale.US, "%.0f", data.speedKmh), cx, cy + innerR * 0.14f, pText);
-        pText.setColor(COL_DIM_TEXT);
-        pText.setTextSize(innerR * 0.085f);
-        canvas.drawText("KM/H", cx, cy + innerR * 0.25f, pText);
+
+        if (data.speedWarningActive || data.rpmWarningActive) {
+            String warnLabel = (data.speedWarningActive && data.rpmWarningActive)
+                    ? "! SPEED + RPM !"
+                    : (data.speedWarningActive
+                        ? String.format(Locale.US, "! OVERSPEED >%d !", data.speedLimitKmh)
+                        : String.format(Locale.US, "! HIGH RPM >%d !", data.rpmLimit));
+            pText.setColor(COL_REDLINE);
+            pText.setTextSize(innerR * 0.082f);
+            canvas.drawText(warnLabel, cx, cy + innerR * 0.255f, pText);
+        } else {
+            pText.setColor(COL_DIM_TEXT);
+            pText.setTextSize(innerR * 0.085f);
+            canvas.drawText("KM/H", cx, cy + innerR * 0.25f, pText);
+        }
 
         // Estimated Gear Box
         float gearW = innerR * 0.20f;

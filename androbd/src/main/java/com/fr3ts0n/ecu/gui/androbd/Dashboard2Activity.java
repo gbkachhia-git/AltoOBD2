@@ -98,7 +98,25 @@ public class Dashboard2Activity extends AppCompatActivity
     private static final long STALE_SOFT_RESET_MS = 6_000L;
     private static final long STALE_BT_RECONNECT_MS = 14_000L;
     private static final long RECONNECT_COOLDOWN_MS = 10_000L;
+	
+	private void syncAlertConfigToState() {
+        if (alertMonitor == null) return;
+        state.speedAlertEnabled = alertMonitor.isSpeedAlertEnabled();
+        state.rpmAlertEnabled = alertMonitor.isRpmAlertEnabled();
+        state.speedLimitKmh = alertMonitor.getSpeedLimitKmh();
+        state.rpmLimit = alertMonitor.getRpmLimit();
+        state.soundEnabled = alertMonitor.isSoundEnabled();
+    }
 
+    @Override
+    public void onAlertLimitClicked() {
+        if (alertMonitor != null) {
+            alertMonitor.showSettingsDialog(this, () -> {
+                syncAlertConfigToState();
+                clusterView.updateData(state);
+            });
+        }
+    }
     // Strictly sorted ascending for ObdProt.setFixedPid binarySearch
     private static final int[] DASH2_PIDS = {
         0x04, 0x05, 0x06, 0x07, 0x0B, 0x0C, 0x0D, 0x0F, 0x10, 0x11, 0x42, 0x5E
@@ -136,6 +154,7 @@ public class Dashboard2Activity extends AppCompatActivity
 
     private SharedPreferences prefs;
     private Dashboard2ClusterView clusterView;
+	private DrivingAlertMonitor alertMonitor;
     private FrameLayout mapContainer;
     private CircularMapView mapView;
     private TextView tvMapBanner;
@@ -207,6 +226,8 @@ public class Dashboard2Activity extends AppCompatActivity
 
         setContentView(R.layout.activity_dashboard2);
         prefs = getSharedPreferences(PREFS, MODE_PRIVATE);
+		alertMonitor = new DrivingAlertMonitor(this);
+        syncAlertConfigToState();
         loadPersistedState();
 
         clusterView = findViewById(R.id.dashboard2_cluster);
@@ -285,6 +306,11 @@ public class Dashboard2Activity extends AppCompatActivity
 
     @Override
     protected void onResume() {
+		if (alertMonitor != null) {
+          alertMonitor.reloadPreferences();
+          alertMonitor.resetLatch();
+          syncAlertConfigToState();
+		}
         super.onResume();
         hideSystemBars();
         MainActivity.setKeepObdDataActive(true);
@@ -299,6 +325,7 @@ public class Dashboard2Activity extends AppCompatActivity
 
     @Override
     protected void onPause() {
+		if (alertMonitor != null) alertMonitor.release();
         super.onPause();
         MainActivity.setKeepObdDataActive(false);
         uiHandler.removeCallbacks(refreshTask);
@@ -313,6 +340,7 @@ public class Dashboard2Activity extends AppCompatActivity
 
     @Override
     protected void onDestroy() {
+		if (alertMonitor != null) alertMonitor.release();
         super.onDestroy();
         ioExecutor.shutdownNow();
         if (mapView != null) {
@@ -414,8 +442,10 @@ public class Dashboard2Activity extends AppCompatActivity
 
         if (!Double.isNaN(destLat)) {
             long now = System.currentTimeMillis();
-            if (pendingRouteOnGps || (now - lastRouteFetchMs > 25_000L)) {
-                boolean fitFirst = pendingRouteOnGps;
+            boolean needRoadRoute = (mapView != null && !mapView.hasRoadRoute());
+            long retryInterval = needRoadRoute ? 10_000L : 25_000L;
+            if (pendingRouteOnGps || (now - lastRouteFetchMs > retryInterval)) {
+                boolean fitFirst = pendingRouteOnGps || needRoadRoute;
                 pendingRouteOnGps = false;
                 fetchDrivingRouteAsync(fitFirst);
             }
@@ -698,13 +728,35 @@ public class Dashboard2Activity extends AppCompatActivity
     // OSRM Turn-by-Turn Route Fetching (Dual Endpoint + Direct Fallback)
     // ------------------------------------------------------------------
 
+    // ------------------------------------------------------------------
+    // 3-Engine Road Routing (OSRM Primary -> OSRM DE -> Valhalla Auto)
+    // ------------------------------------------------------------------
+
+    private static class RouteResult {
+        final double distKm;
+        final double etaMin;
+        final List<double[]> points;
+        final List<NavStep> steps;
+
+        RouteResult(double distKm, double etaMin, List<double[]> points, List<NavStep> steps) {
+            this.distKm = distKm;
+            this.etaMin = etaMin;
+            this.points = points;
+            this.steps = steps;
+        }
+    }
+
     private void fetchDrivingRouteAsync(final boolean fitRouteNow) {
         if (Double.isNaN(currLat) || Double.isNaN(destLat)) return;
         lastRouteFetchMs = System.currentTimeMillis();
         final double sLat = currLat, sLon = currLon, dLat = destLat, dLon = destLon;
 
         ioExecutor.execute(() -> {
-            String[] endpoints = {
+            String lastErr = "No route";
+            RouteResult result = null;
+
+            // 1. OSRM Primary + OSRM Germany Mirror
+            String[] osrmUrls = {
                 String.format(Locale.US,
                         "https://router.project-osrm.org/route/v1/driving/%.6f,%.6f;%.6f,%.6f?overview=full&geometries=geojson&steps=true",
                         sLon, sLat, dLon, dLat),
@@ -713,20 +765,29 @@ public class Dashboard2Activity extends AppCompatActivity
                         sLon, sLat, dLon, dLat)
             };
 
-            JSONObject routeObj = null;
-            for (String ep : endpoints) {
+            for (String url : osrmUrls) {
                 try {
-                    JSONObject root = new JSONObject(httpGet(ep));
-                    JSONArray routes = root.optJSONArray("routes");
-                    if (routes != null && routes.length() > 0) {
-                        routeObj = routes.getJSONObject(0);
-                        break;
-                    }
-                } catch (Exception ignored) {}
+                    result = parseOsrmResponse(httpGet(url));
+                    if (result != null && result.points.size() >= 2) break;
+                } catch (Exception e) {
+                    lastErr = e.getClass().getSimpleName() + ": " + e.getMessage();
+                }
             }
 
-            if (routeObj == null) {
-                uiHandler.post(() -> {
+            // 2. Fallback: Valhalla Auto Router (500m road snapping for landmarks like Atal Bridge)
+            if (result == null || result.points.size() < 2) {
+                try {
+                    result = fetchValhallaRoute(sLat, sLon, dLat, dLon);
+                } catch (Exception e) {
+                    lastErr = e.getClass().getSimpleName() + ": " + e.getMessage();
+                }
+            }
+
+            final RouteResult finalRes = result;
+            final String finalErr = lastErr;
+
+            uiHandler.post(() -> {
+                if (finalRes == null || finalRes.points.size() < 2) {
                     float[] direct = new float[1];
                     Location.distanceBetween(sLat, sLon, dLat, dLon, direct);
                     lastRouteDistKm = direct[0] / 1000.0;
@@ -737,61 +798,232 @@ public class Dashboard2Activity extends AppCompatActivity
                         if (fitRouteNow) mapView.fitRouteBounds();
                     }
                     updateMapBannerText();
-                });
-                return;
-            }
-
-            try {
-                final double distKm = routeObj.getDouble("distance") / 1000.0;
-                final double etaMin = routeObj.getDouble("duration") / 60.0;
-                JSONArray coords = routeObj.getJSONObject("geometry").getJSONArray("coordinates");
-
-                final List<double[]> pts = new ArrayList<>(coords.length());
-                for (int i = 0; i < coords.length(); i++) {
-                    JSONArray c = coords.getJSONArray(i);
-                    pts.add(new double[]{c.getDouble(1), c.getDouble(0)}); // [lat, lon]
+                    if (fitRouteNow) {
+                        Toast.makeText(this, "Road route unavailable (" + finalErr + ")", Toast.LENGTH_LONG).show();
+                    }
+                    return;
                 }
 
-                final List<NavStep> parsedSteps = new ArrayList<>();
-                JSONArray legs = routeObj.optJSONArray("legs");
-                if (legs != null && legs.length() > 0) {
-                    JSONArray steps = legs.getJSONObject(0).optJSONArray("steps");
-                    if (steps != null) {
-                        for (int i = 0; i < steps.length(); i++) {
-                            JSONObject st = steps.getJSONObject(i);
-                            JSONObject man = st.optJSONObject("maneuver");
-                            if (man == null) continue;
-                            JSONArray locArr = man.optJSONArray("location");
-                            if (locArr == null || locArr.length() < 2) continue;
-                            double mLon = locArr.getDouble(0);
-                            double mLat = locArr.getDouble(1);
-                            String type = man.optString("type", "continue");
-                            String mod = man.optString("modifier", "straight");
-                            String road = st.optString("name", "");
-                            parsedSteps.add(new NavStep(maneuverArrow(type, mod),
-                                    maneuverLabel(type, mod), road, mLat, mLon));
-                        }
-                    }
+                lastRouteDistKm = finalRes.distKm;
+                lastRouteEtaMin = finalRes.etaMin;
+                navSteps.clear();
+                navSteps.addAll(finalRes.steps);
+                currentStepIdx = (navSteps.size() > 1) ? 1 : 0;
+
+                if (mapView != null) {
+                    mapView.setDestination(dLat, dLon, false);
+                    mapView.setRoutePoints(finalRes.points, fitRouteNow);
                 }
-
-                uiHandler.post(() -> {
-                    lastRouteDistKm = distKm;
-                    lastRouteEtaMin = etaMin;
-                    navSteps.clear();
-                    navSteps.addAll(parsedSteps);
-                    currentStepIdx = (navSteps.size() > 1) ? 1 : 0;
-
-                    if (mapView != null) {
-                        mapView.setDestination(dLat, dLon, false);
-                        mapView.setRoutePoints(pts, fitRouteNow);
-                    }
-                    updateActiveNavStep();
-                    updateMapBannerText();
-                });
-            } catch (Exception ignored) {}
+                updateActiveNavStep();
+                updateMapBannerText();
+            });
         });
     }
 
+    private RouteResult parseOsrmResponse(String jsonBody) throws Exception {
+        JSONObject root = new JSONObject(jsonBody);
+        JSONArray routes = root.optJSONArray("routes");
+        if (routes == null || routes.length() == 0) return null;
+        JSONObject routeObj = routes.getJSONObject(0);
+
+        double distKm = routeObj.getDouble("distance") / 1000.0;
+        double etaMin = routeObj.getDouble("duration") / 60.0;
+        JSONArray coords = routeObj.getJSONObject("geometry").getJSONArray("coordinates");
+
+        List<double[]> pts = new ArrayList<>(coords.length());
+        for (int i = 0; i < coords.length(); i++) {
+            JSONArray c = coords.getJSONArray(i);
+            pts.add(new double[]{c.getDouble(1), c.getDouble(0)}); // [lat, lon]
+        }
+
+        List<NavStep> parsedSteps = new ArrayList<>();
+        JSONArray legs = routeObj.optJSONArray("legs");
+        if (legs != null && legs.length() > 0) {
+            JSONArray steps = legs.getJSONObject(0).optJSONArray("steps");
+            if (steps != null) {
+                for (int i = 0; i < steps.length(); i++) {
+                    JSONObject st = steps.getJSONObject(i);
+                    JSONObject man = st.optJSONObject("maneuver");
+                    if (man == null) continue;
+                    JSONArray locArr = man.optJSONArray("location");
+                    if (locArr == null || locArr.length() < 2) continue;
+                    double mLon = locArr.getDouble(0);
+                    double mLat = locArr.getDouble(1);
+                    String type = man.optString("type", "continue");
+                    String mod = man.optString("modifier", "straight");
+                    String road = st.optString("name", "");
+                    parsedSteps.add(new NavStep(maneuverArrow(type, mod),
+                            maneuverLabel(type, mod), road, mLat, mLon));
+                }
+            }
+        }
+        return new RouteResult(distKm, etaMin, pts, parsedSteps);
+    }
+
+    private RouteResult fetchValhallaRoute(double sLat, double sLon, double dLat, double dLon) throws Exception {
+        JSONObject req = new JSONObject();
+        JSONArray locs = new JSONArray();
+
+        JSONObject start = new JSONObject();
+        start.put("lat", sLat);
+        start.put("lon", sLon);
+        start.put("radius", 300);
+        locs.put(start);
+
+        JSONObject end = new JSONObject();
+        end.put("lat", dLat);
+        end.put("lon", dLon);
+        end.put("radius", 500);
+        locs.put(end);
+
+        req.put("locations", locs);
+        req.put("costing", "auto");
+        req.put("units", "kilometers");
+
+        String body = httpPostJson("https://valhalla1.openstreetmap.de/route", req.toString());
+        JSONObject root = new JSONObject(body);
+        JSONObject trip = root.optJSONObject("trip");
+        if (trip == null) return null;
+
+        JSONObject summary = trip.getJSONObject("summary");
+        double distKm = summary.getDouble("length");
+        double etaMin = summary.getDouble("time") / 60.0;
+
+        JSONArray legs = trip.getJSONArray("legs");
+        if (legs.length() == 0) return null;
+        JSONObject leg = legs.getJSONObject(0);
+        List<double[]> pts = decodePolyline6(leg.getString("shape"));
+        if (pts.size() < 2) return null;
+
+        List<NavStep> parsedSteps = new ArrayList<>();
+        JSONArray maneuvers = leg.optJSONArray("maneuvers");
+        if (maneuvers != null) {
+            for (int i = 0; i < maneuvers.length(); i++) {
+                JSONObject m = maneuvers.getJSONObject(i);
+                int shapeIdx = m.optInt("begin_shape_index", 0);
+                shapeIdx = Math.max(0, Math.min(pts.size() - 1, shapeIdx));
+                double[] loc = pts.get(shapeIdx);
+                int mType = m.optInt("type", 8);
+                String road = "";
+                JSONArray streets = m.optJSONArray("street_names");
+                if (streets != null && streets.length() > 0) {
+                    road = streets.optString(0, "");
+                }
+                parsedSteps.add(new NavStep(valhallaArrow(mType),
+                        valhallaLabel(mType), road, loc[0], loc[1]));
+            }
+        }
+        return new RouteResult(distKm, etaMin, pts, parsedSteps);
+    }
+
+    private List<double[]> decodePolyline6(String encoded) {
+        List<double[]> pts = new ArrayList<>();
+        int idx = 0;
+        int len = encoded.length();
+        long lat = 0;
+        long lon = 0;
+
+        while (idx < len) {
+            int b;
+            int shift = 0;
+            long result = 0;
+            do {
+                b = encoded.charAt(idx++) - 63;
+                result |= (long) (b & 0x1F) << shift;
+                shift += 5;
+            } while (b >= 0x20 && idx < len);
+            long dlat = ((result & 1) != 0) ? ~(result >> 1) : (result >> 1);
+            lat += dlat;
+
+            if (idx >= len) break;
+            shift = 0;
+            result = 0;
+            do {
+                b = encoded.charAt(idx++) - 63;
+                result |= (long) (b & 0x1F) << shift;
+                shift += 5;
+            } while (b >= 0x20 && idx < len);
+            long dlon = ((result & 1) != 0) ? ~(result >> 1) : (result >> 1);
+            lon += dlon;
+
+            pts.add(new double[]{lat / 1e6, lon / 1e6});
+        }
+        return pts;
+    }
+
+    private String valhallaArrow(int type) {
+        if (type == 4 || type == 5 || type == 6) return "★";
+        if (type == 26 || type == 27) return "↻";
+        if (type == 12 || type == 13) return "↶";
+        if (type == 14 || type == 15 || type == 16 || type == 19 || type == 21 || type == 24) return "↰";
+        if (type == 9 || type == 10 || type == 11 || type == 18 || type == 20 || type == 23) return "↱";
+        return "↑";
+    }
+
+    private String valhallaLabel(int type) {
+        if (type == 4 || type == 5 || type == 6) return "Arrive";
+        if (type == 26 || type == 27) return "Roundabout";
+        if (type == 12 || type == 13) return "U-turn";
+        if (type == 16 || type == 19 || type == 24) return "Keep L";
+        if (type == 9 || type == 18 || type == 23) return "Keep R";
+        if (type == 14 || type == 15 || type == 21) return "Left";
+        if (type == 10 || type == 11 || type == 20) return "Right";
+        return "Straight";
+    }
+
+    private String httpGet(String urlStr) throws Exception {
+        HttpURLConnection conn = (HttpURLConnection) new URL(urlStr).openConnection();
+        conn.setInstanceFollowRedirects(true);
+        conn.setConnectTimeout(12000);
+        conn.setReadTimeout(12000);
+        conn.setRequestProperty("User-Agent", "AltoOBD2-Android/1.0 (Android)");
+        conn.setRequestProperty("Accept", "application/json");
+        try {
+            int code = conn.getResponseCode();
+            if (code < 200 || code >= 300) {
+                throw new java.io.IOException("HTTP " + code);
+            }
+            try (BufferedReader br = new BufferedReader(new InputStreamReader(conn.getInputStream()))) {
+                StringBuilder sb = new StringBuilder();
+                String line;
+                while ((line = br.readLine()) != null) sb.append(line);
+                return sb.toString();
+            }
+        } finally {
+            conn.disconnect();
+        }
+    }
+
+    private String httpPostJson(String urlStr, String jsonBody) throws Exception {
+        HttpURLConnection conn = (HttpURLConnection) new URL(urlStr).openConnection();
+        conn.setInstanceFollowRedirects(true);
+        conn.setRequestMethod("POST");
+        conn.setDoOutput(true);
+        conn.setConnectTimeout(12000);
+        conn.setReadTimeout(12000);
+        conn.setRequestProperty("User-Agent", "AltoOBD2-Android/1.0 (Android)");
+        conn.setRequestProperty("Content-Type", "application/json; charset=UTF-8");
+        conn.setRequestProperty("Accept", "application/json");
+        try {
+            byte[] payload = jsonBody.getBytes("UTF-8");
+            try (java.io.OutputStream os = conn.getOutputStream()) {
+                os.write(payload);
+            }
+            int code = conn.getResponseCode();
+            if (code < 200 || code >= 300) {
+                throw new java.io.IOException("HTTP " + code);
+            }
+            try (BufferedReader br = new BufferedReader(new InputStreamReader(conn.getInputStream()))) {
+                StringBuilder sb = new StringBuilder();
+                String line;
+                while ((line = br.readLine()) != null) sb.append(line);
+                return sb.toString();
+            }
+        } finally {
+            conn.disconnect();
+        }
+    }
+	
     private void updateActiveNavStep() {
         if (navSteps.isEmpty() || Double.isNaN(currLat)) return;
         float[] dist = new float[1];
@@ -876,21 +1108,7 @@ public class Dashboard2Activity extends AppCompatActivity
         return s.length() > 14 ? s.substring(0, 14) + "…" : s;
     }
 
-    private String httpGet(String urlStr) throws Exception {
-        HttpURLConnection conn = (HttpURLConnection) new URL(urlStr).openConnection();
-        conn.setConnectTimeout(12000);
-        conn.setReadTimeout(12000);
-        conn.setRequestProperty("User-Agent", "AltoOBD2-Android/1.0 (+https://github.com/AltoOBD2)");
-        conn.setRequestProperty("Accept", "application/json");
-        try (BufferedReader br = new BufferedReader(new InputStreamReader(conn.getInputStream()))) {
-            StringBuilder sb = new StringBuilder();
-            String line;
-            while ((line = br.readLine()) != null) sb.append(line);
-            return sb.toString();
-        } finally {
-            conn.disconnect();
-        }
-    }
+
 
     // ------------------------------------------------------------------
     // OBD Polling + 2-Stage Bluetooth Stall / Auto-Reconnect Watchdog
@@ -911,6 +1129,12 @@ public class Dashboard2Activity extends AppCompatActivity
     }
 
     private void runConnectionWatchdog(long nowMs, ElmProt.STAT st) {
+		// In Demo Mode (used on Android Emulator), do not trigger Bluetooth reconnect
+        if (CommService.medium == CommService.MEDIUM.DEMO) {
+            state.connected = true;
+            state.elmStatus = "DEMO";
+            return;
+        }
         boolean linkDown = (st == ElmProt.STAT.DISCONNECTED
                 || st == ElmProt.STAT.ERROR
                 || st == ElmProt.STAT.BUSERROR
@@ -1069,7 +1293,13 @@ public class Dashboard2Activity extends AppCompatActivity
                 persistState();
             }
 
-            clusterView.updateData(state);
+            if (alertMonitor != null) {
+                DrivingAlertMonitor.AlertState alert = alertMonitor.checkAndBeep(nowMs, state.speedKmh, state.rpm);
+                state.speedWarningActive = alert.speedExceeded;
+                state.rpmWarningActive = alert.rpmExceeded;
+                syncAlertConfigToState();
+            }
+			clusterView.updateData(state);
         } catch (Throwable ignored) {}
     }
 

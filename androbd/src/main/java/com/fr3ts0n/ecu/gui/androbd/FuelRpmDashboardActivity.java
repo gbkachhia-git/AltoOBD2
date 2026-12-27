@@ -119,6 +119,7 @@ public class FuelRpmDashboardActivity extends AppCompatActivity {
     };
 
     private SharedPreferences prefs;
+	private DrivingAlertMonitor alertMonitor;
     private SelectedFuel selectedFuel = SelectedFuel.PETROL;
 
     // Active customizable properties
@@ -191,6 +192,7 @@ public class FuelRpmDashboardActivity extends AppCompatActivity {
             setContentView(R.layout.activity_fuel_rpm_dashboard);
 
             prefs = getSharedPreferences(PREFS_NAME, MODE_PRIVATE);
+			alertMonitor = new DrivingAlertMonitor(this);
             loadSavedPreferences();
 
             bindViews();
@@ -485,6 +487,7 @@ public class FuelRpmDashboardActivity extends AppCompatActivity {
 
     private void showCustomizeMenu() {
         String[] options = {
+            "Speed & RPM Warning Limits",
             "Resize Panels (Height & Width)",
             "Change Font Sizes (All Items)",
             "Change Colors (All Items)",
@@ -493,9 +496,10 @@ public class FuelRpmDashboardActivity extends AppCompatActivity {
         new AlertDialog.Builder(this)
                 .setTitle(R.string.dash_customize_title)
                 .setItems(options, (d, which) -> {
-                    if (which == 0) showPanelSizeDialog();
-                    else if (which == 1) showFontSizeDialog();
-                    else if (which == 2) showColorMenu();
+                    if (which == 0 && alertMonitor != null) alertMonitor.showSettingsDialog(this, null);
+                    else if (which == 1) showPanelSizeDialog();
+                    else if (which == 2) showFontSizeDialog();
+                    else if (which == 3) showColorMenu();
                     else resetStyleDefaults();
                 })
                 .setNegativeButton(R.string.dash_close, null)
@@ -688,6 +692,10 @@ public class FuelRpmDashboardActivity extends AppCompatActivity {
 
     @Override
     protected void onResume() {
+		if (alertMonitor != null) {
+            alertMonitor.reloadPreferences();
+            alertMonitor.resetLatch();
+        }
         super.onResume();
         lastSampleMs = 0L;
         uiHandler.removeCallbacks(refreshTask);
@@ -696,6 +704,10 @@ public class FuelRpmDashboardActivity extends AppCompatActivity {
 
     @Override
     protected void onPause() {
+		if (alertMonitor != null) {
+            alertMonitor.reloadPreferences();
+            alertMonitor.resetLatch();
+        }
         super.onPause();
         uiHandler.removeCallbacks(refreshTask);
     }
@@ -777,6 +789,24 @@ public class FuelRpmDashboardActivity extends AppCompatActivity {
             }
             if (gaugeFuel != null && gaugeFuel.getWidth() > 0) {
                 gaugeFuel.speedTo((float) Math.max(0.0, Math.min(maxScale, instantEconomy)));
+            }
+			if (alertMonitor != null) {
+                DrivingAlertMonitor.AlertState alert = alertMonitor.checkAndBeep(nowMs, speedKmh, rpm);
+                if (alert.rpmExceeded) {
+                    tvRpmTitle.setText(String.format(Locale.US, "⚠ HIGH RPM (>%d)", alertMonitor.getRpmLimit()));
+                    tvRpmTitle.setTextColor(Color.parseColor("#FF1744"));
+                } else {
+                    tvRpmTitle.setText(R.string.dash_engine_rpm);
+                    tvRpmTitle.setTextColor(colorRpm);
+                }
+                if (alert.speedExceeded) {
+                    tvFuelGaugeTitle.setText(String.format(Locale.US, "⚠ OVERSPEED (>%d km/h)", alertMonitor.getSpeedLimitKmh()));
+                    tvFuelGaugeTitle.setTextColor(Color.parseColor("#FF1744"));
+                } else {
+                    boolean isCng = (selectedFuel == SelectedFuel.CNG);
+                    tvFuelGaugeTitle.setText(isCng ? R.string.dash_fuel_title_cng : R.string.dash_fuel_title_petrol);
+                    tvFuelGaugeTitle.setTextColor(isCng ? colorCng : colorPetrol);
+                }
             }
             updateSummaryViews(speedKmh, fuelRatePerHour);
         } catch (Throwable ignored) {}

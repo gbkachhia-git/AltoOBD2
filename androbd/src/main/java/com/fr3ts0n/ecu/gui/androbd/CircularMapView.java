@@ -28,15 +28,16 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 
 /**
- * Native Android Canvas circular slippy-map view with OpenStreetMap tile loading,
- * disk + memory caching, driving route polyline, destination pin, and rotating GPS arrow.
+ * Native Android Canvas circular slippy-map view with 3-provider road tile fallback
+ * (Esri World Street Map -> CartoDB Voyager -> OpenStreetMap), disk + memory caching,
+ * road route polyline, destination pin, and rotating GPS arrow.
  */
 public class CircularMapView extends View {
 
     private static final int TILE_SIZE = 256;
     private static final int MIN_ZOOM = 5;
     private static final int MAX_ZOOM = 18;
-    private static final String TILE_USER_AGENT = "AltoOBD2-Android/1.0 (+https://github.com/AltoOBD2)";
+    private static final String TILE_USER_AGENT = "AltoOBD2-Android/1.0 (Android)";
 
     private final Paint pBg = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final Paint pGrid = new Paint(Paint.ANTI_ALIAS_FLAG);
@@ -54,10 +55,13 @@ public class CircularMapView extends View {
     private final Path routePath = new Path();
     private final Path arrowPath = new Path();
 
-    private final ExecutorService tileExecutor = Executors.newFixedThreadPool(3);
+    private final ExecutorService tileExecutor = Executors.newFixedThreadPool(4);
     private final Set<String> inFlight = Collections.synchronizedSet(new HashSet<String>());
     private final LruCache<String, Bitmap> memCache = new LruCache<>(64);
     private File diskCacheDir;
+
+    private volatile int tilesLoadedCount = 0;
+    private volatile String lastTileError = null;
 
     // Camera center (default Ahmedabad)
     private double centerLat = 23.0225;
@@ -95,7 +99,7 @@ public class CircularMapView extends View {
     }
 
     private void init(Context context) {
-        diskCacheDir = new File(context.getCacheDir(), "osm_tiles");
+        diskCacheDir = new File(context.getCacheDir(), "road_map_tiles_v2");
         if (!diskCacheDir.exists()) {
             //noinspection ResultOfMethodCallIgnored
             diskCacheDir.mkdirs();
@@ -110,13 +114,13 @@ public class CircularMapView extends View {
 
         pHalo.setColor(0xEEFFFFFF);
         pHalo.setStyle(Paint.Style.STROKE);
-        pHalo.setStrokeWidth(11f);
+        pHalo.setStrokeWidth(12f);
         pHalo.setStrokeCap(Paint.Cap.ROUND);
         pHalo.setStrokeJoin(Paint.Join.ROUND);
 
         pRoute.setColor(0xFF0284C7);
         pRoute.setStyle(Paint.Style.STROKE);
-        pRoute.setStrokeWidth(6.5f);
+        pRoute.setStrokeWidth(7f);
         pRoute.setStrokeCap(Paint.Cap.ROUND);
         pRoute.setStrokeJoin(Paint.Join.ROUND);
 
@@ -140,9 +144,13 @@ public class CircularMapView extends View {
         pArrowStroke.setStyle(Paint.Style.STROKE);
         pArrowStroke.setStrokeWidth(3f);
 
-        pAttr.setColor(0xAA334155);
-        pAttr.setTextSize(16f);
+        pAttr.setColor(0xBB334155);
+        pAttr.setTextSize(15f);
         pAttr.setTextAlign(Paint.Align.CENTER);
+    }
+
+    public boolean hasRoadRoute() {
+        return routePoints.size() >= 2;
     }
 
     public void setCarLocation(double lat, double lon, float bearing, boolean followCar) {
@@ -343,11 +351,11 @@ public class CircularMapView extends View {
         clipPath.addCircle(cx, cy, radius, Path.Direction.CW);
         canvas.clipPath(clipPath);
 
-        // 1. Background & OpenStreetMap tiles
+        // 1. Background & road map tiles
         canvas.drawRect(0, 0, w, h, pBg);
         drawTiles(canvas, w, h, cx, cy);
 
-        // 2. Driving route polyline (or dashed direct line while offline)
+        // 2. Actual road route polyline (blue) or dashed fallback only if offline
         drawRoute(canvas, cx, cy);
 
         // 3. Destination pin
@@ -365,8 +373,11 @@ public class CircularMapView extends View {
             drawCarArrow(canvas, vx, vy, carBearing);
         }
 
-        // 5. Required lightweight OSM attribution
-        canvas.drawText("© OpenStreetMap", cx, h - 4f, pAttr);
+        // 5. Attribution or tile diagnostic if 0 tiles loaded
+        String footer = (tilesLoadedCount == 0 && lastTileError != null)
+                ? ("Map err: " + lastTileError)
+                : "© Esri / OpenStreetMap";
+        canvas.drawText(footer, cx, h - 4f, pAttr);
 
         canvas.restore();
     }
@@ -448,46 +459,77 @@ public class CircularMapView extends View {
 
         tileExecutor.execute(() -> {
             try {
-                File cachedFile = new File(diskCacheDir, key + ".png");
+                File cachedFile = new File(diskCacheDir, key + ".img");
                 if (cachedFile.exists() && cachedFile.length() > 100) {
                     Bitmap diskBmp = BitmapFactory.decodeFile(cachedFile.getAbsolutePath());
                     if (diskBmp != null) {
                         memCache.put(key, diskBmp);
+                        tilesLoadedCount++;
                         postInvalidate();
                         return;
                     }
                 }
 
-                String urlStr = String.format(Locale.US,
-                        "https://tile.openstreetmap.org/%d/%d/%d.png", z, x, y);
-                HttpURLConnection conn = (HttpURLConnection) new URL(urlStr).openConnection();
-                conn.setConnectTimeout(8000);
-                conn.setReadTimeout(8000);
-                conn.setRequestProperty("User-Agent", TILE_USER_AGENT);
-                conn.setRequestProperty("Accept", "image/png,image/*;q=0.8");
+                // 3-provider fallback: Esri World Street Map (z/y/x), Carto Voyager, OSM
+                String[] urls = {
+                    String.format(Locale.US,
+                            "https://server.arcgisonline.com/ArcGIS/rest/services/World_Street_Map/MapServer/tile/%d/%d/%d",
+                            z, y, x),
+                    String.format(Locale.US,
+                            "https://a.basemaps.cartocdn.com/rastertiles/voyager/%d/%d/%d.png",
+                            z, x, y),
+                    String.format(Locale.US,
+                            "https://tile.openstreetmap.org/%d/%d/%d.png",
+                            z, x, y)
+                };
 
-                if (conn.getResponseCode() == HttpURLConnection.HTTP_OK) {
-                    ByteArrayOutputStream baos = new ByteArrayOutputStream();
-                    try (InputStream is = conn.getInputStream()) {
-                        byte[] buf = new byte[4096];
-                        int r;
-                        while ((r = is.read(buf)) != -1) {
-                            baos.write(buf, 0, r);
+                String err = null;
+                for (String urlStr : urls) {
+                    HttpURLConnection conn = null;
+                    try {
+                        conn = (HttpURLConnection) new URL(urlStr).openConnection();
+                        conn.setInstanceFollowRedirects(true);
+                        conn.setConnectTimeout(8000);
+                        conn.setReadTimeout(8000);
+                        conn.setRequestProperty("User-Agent", TILE_USER_AGENT);
+                        conn.setRequestProperty("Accept", "image/png,image/jpeg,image/*;q=0.8");
+
+                        int code = conn.getResponseCode();
+                        if (code >= 200 && code < 300) {
+                            ByteArrayOutputStream baos = new ByteArrayOutputStream();
+                            try (InputStream is = conn.getInputStream()) {
+                                byte[] buf = new byte[4096];
+                                int r;
+                                while ((r = is.read(buf)) != -1) {
+                                    baos.write(buf, 0, r);
+                                }
+                            }
+                            byte[] bytes = baos.toByteArray();
+                            Bitmap bmp = BitmapFactory.decodeByteArray(bytes, 0, bytes.length);
+                            if (bmp != null) {
+                                memCache.put(key, bmp);
+                                tilesLoadedCount++;
+                                lastTileError = null;
+                                try (FileOutputStream fos = new FileOutputStream(cachedFile)) {
+                                    fos.write(bytes);
+                                } catch (Exception ignored) {}
+                                postInvalidate();
+                                return;
+                            }
+                            err = "DecodeFail";
+                        } else {
+                            err = "HTTP " + code;
                         }
-                    }
-                    byte[] bytes = baos.toByteArray();
-                    Bitmap bmp = BitmapFactory.decodeByteArray(bytes, 0, bytes.length);
-                    if (bmp != null) {
-                        memCache.put(key, bmp);
-                        try (FileOutputStream fos = new FileOutputStream(cachedFile)) {
-                            fos.write(bytes);
-                        } catch (Exception ignored) {}
-                        postInvalidate();
+                    } catch (Exception ex) {
+                        err = ex.getClass().getSimpleName();
+                    } finally {
+                        if (conn != null) conn.disconnect();
                     }
                 }
-                conn.disconnect();
-            } catch (Exception ignored) {
-                // Will retry automatically on next pan or invalidate
+                if (err != null) {
+                    lastTileError = err;
+                    postInvalidate();
+                }
             } finally {
                 inFlight.remove(key);
             }
