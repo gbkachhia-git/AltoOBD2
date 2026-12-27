@@ -322,11 +322,12 @@ public class Dashboard2Activity extends AppCompatActivity
         uiHandler.removeCallbacks(refreshTask);
         uiHandler.post(refreshTask);
     }
-
     @Override
     protected void onPause() {
-		if (alertMonitor != null) alertMonitor.release();
         super.onPause();
+        if (alertMonitor != null) {
+            alertMonitor.release();
+        }
         MainActivity.setKeepObdDataActive(false);
         uiHandler.removeCallbacks(refreshTask);
         stopLocationUpdates();
@@ -340,8 +341,10 @@ public class Dashboard2Activity extends AppCompatActivity
 
     @Override
     protected void onDestroy() {
-		if (alertMonitor != null) alertMonitor.release();
         super.onDestroy();
+        if (alertMonitor != null) {
+            alertMonitor.release();
+        }
         ioExecutor.shutdownNow();
         if (mapView != null) {
             mapView.shutdown();
