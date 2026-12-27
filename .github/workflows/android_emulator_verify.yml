@@ -39,9 +39,18 @@ jobs:
           set -euo pipefail
 
           adb wait-for-device
-          sleep 2
+          adb root >/dev/null 2>&1 || true
+          sleep 3
+          adb wait-for-device
+          for i in $(seq 1 15); do
+            if adb shell true >/dev/null 2>&1; then
+              break
+            fi
+            sleep 1
+          done
+          echo "ADB shell uid: $(adb shell id -u | tr -d '\r')"
           adb logcat -c
-
+          
           adb install -r androbd/build/outputs/apk/debug/androbd-debug.apk
 
           PKG=$(adb shell pm list packages | tr -d '\r' | sed 's/^package://' | grep -i -E 'androbd|altoobd' | head -n 1 || true)
