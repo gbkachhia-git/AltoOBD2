@@ -31,7 +31,7 @@ public class Dashboard2ClusterView extends View {
         void onOdometerClicked();
         void onRightDialClicked();
         void onObdPillClicked();
-		onAlertLimitClicked();
+		void onAlertLimitClicked();
         void onRightDialBoundsChanged(float cx, float cy, float innerR);
     }
 
