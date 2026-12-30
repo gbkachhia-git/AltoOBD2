@@ -7,6 +7,7 @@ import android.graphics.Canvas;
 import android.graphics.DashPathEffect;
 import android.graphics.Paint;
 import android.graphics.Path;
+import android.os.SystemClock;
 import android.util.AttributeSet;
 import android.util.LruCache;
 import android.view.MotionEvent;
@@ -20,23 +21,30 @@ import java.net.HttpURLConnection;
 import java.net.URL;
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Locale;
+import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 
 /**
- * Native Android Canvas circular slippy-map view with 3-provider road tile fallback
- * (Esri World Street Map -> CartoDB Voyager -> OpenStreetMap), disk + memory caching,
- * road route polyline, destination pin, and rotating GPS arrow.
+ * Native Android Canvas circular navigation map featuring:
+ *  - Heading-Up (Course-Up) smooth map rotation so the car arrow always points vertically UP
+ *  - Speed-adaptive smooth fractional auto-zoom guaranteeing minimum visible road ahead
+ *  - Turn-aware zoom-in when approaching intersections
+ *  - 3-provider road tile fallback (Esri World Street Map -> CartoDB Voyager -> OpenStreetMap)
  */
 public class CircularMapView extends View {
 
     private static final int TILE_SIZE = 256;
-    private static final int MIN_ZOOM = 5;
-    private static final int MAX_ZOOM = 18;
+    private static final int MIN_TILE_ZOOM = 5;
+    private static final int MAX_TILE_ZOOM = 18;
+    private static final float MIN_AUTO_ZOOM = 13.0f;
+    private static final float MAX_AUTO_ZOOM = 17.5f;
+    private static final long FAILED_TILE_RETRY_MS = 6000L;
     private static final String TILE_USER_AGENT = "AltoOBD2-Android/1.0 (Android)";
 
     private final Paint pBg = new Paint(Paint.ANTI_ALIAS_FLAG);
@@ -49,6 +57,8 @@ public class CircularMapView extends View {
     private final Paint pPinStroke = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final Paint pArrowFill = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final Paint pArrowStroke = new Paint(Paint.ANTI_ALIAS_FLAG);
+    private final Paint pCompassBg = new Paint(Paint.ANTI_ALIAS_FLAG);
+    private final Paint pCompassText = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final Paint pAttr = new Paint(Paint.ANTI_ALIAS_FLAG);
 
     private final Path clipPath = new Path();
@@ -57,7 +67,8 @@ public class CircularMapView extends View {
 
     private final ExecutorService tileExecutor = Executors.newFixedThreadPool(4);
     private final Set<String> inFlight = Collections.synchronizedSet(new HashSet<String>());
-    private final LruCache<String, Bitmap> memCache = new LruCache<>(64);
+    private final Map<String, Long> failedTileTimes = Collections.synchronizedMap(new HashMap<String, Long>());
+    private final LruCache<String, Bitmap> memCache = new LruCache<>(72);
     private File diskCacheDir;
 
     private volatile int tilesLoadedCount = 0;
@@ -66,12 +77,26 @@ public class CircularMapView extends View {
     // Camera center (default Ahmedabad)
     private double centerLat = 23.0225;
     private double centerLon = 72.5714;
-    private int zoom = 15;
+
+    // Smooth fractional zoom & heading-up rotation state
+    private float currentZoom = 16.5f;
+    private float targetZoom = 16.5f;
+    private float manualZoomOffset = 0f;
+    private boolean headingUpMode = true;
+    private boolean autoZoomEnabled = true;
+
+    private float targetBearing = 0f;
+    private float displayBearing = 0f;
+    private float displayMapRotation = 0f; // smoothly eases to displayBearing in NAV mode, or 0 in FIT mode
+    private long lastAnimFrameMs = 0L;
+
+    // Speed & turn-aware look-ahead inputs
+    private double currentSpeedKmh = 0.0;
+    private double nextTurnDistM = Double.NaN;
 
     // Live vehicle & destination state
     private double carLat = Double.NaN;
     private double carLon = Double.NaN;
-    private float carBearing = 0f;
     private double destLat = Double.NaN;
     private double destLon = Double.NaN;
 
@@ -114,13 +139,13 @@ public class CircularMapView extends View {
 
         pHalo.setColor(0xEEFFFFFF);
         pHalo.setStyle(Paint.Style.STROKE);
-        pHalo.setStrokeWidth(12f);
+        pHalo.setStrokeWidth(13f);
         pHalo.setStrokeCap(Paint.Cap.ROUND);
         pHalo.setStrokeJoin(Paint.Join.ROUND);
 
         pRoute.setColor(0xFF0284C7);
         pRoute.setStyle(Paint.Style.STROKE);
-        pRoute.setStrokeWidth(7f);
+        pRoute.setStrokeWidth(7.5f);
         pRoute.setStrokeCap(Paint.Cap.ROUND);
         pRoute.setStrokeJoin(Paint.Join.ROUND);
 
@@ -144,8 +169,16 @@ public class CircularMapView extends View {
         pArrowStroke.setStyle(Paint.Style.STROKE);
         pArrowStroke.setStrokeWidth(3f);
 
+        pCompassBg.setColor(0xCC0F172A);
+        pCompassBg.setStyle(Paint.Style.FILL);
+
+        pCompassText.setColor(0xFFF87171);
+        pCompassText.setTextSize(20f);
+        pCompassText.setFakeBoldText(true);
+        pCompassText.setTextAlign(Paint.Align.CENTER);
+
         pAttr.setColor(0xBB334155);
-        pAttr.setTextSize(15f);
+        pAttr.setTextSize(14f);
         pAttr.setTextAlign(Paint.Align.CENTER);
     }
 
@@ -153,24 +186,47 @@ public class CircularMapView extends View {
         return routePoints.size() >= 2;
     }
 
+    public boolean isHeadingUpMode() {
+        return headingUpMode;
+    }
+
     public void setCarLocation(double lat, double lon, float bearing, boolean followCar) {
         this.carLat = lat;
         this.carLon = lon;
-        this.carBearing = bearing;
+        this.targetBearing = normalizeAngle(bearing);
+        this.headingUpMode = followCar;
         if (followCar) {
+            this.autoZoomEnabled = true;
             this.centerLat = lat;
             this.centerLon = lon;
+            recomputeSpeedAutoZoom();
         }
         invalidate();
+    }
+
+    /**
+     * Updates live car speed (km/h) and upcoming turn distance (meters) so the map
+     * automatically adjusts zoom and guarantees sufficient minimum road visibility ahead.
+     */
+    public void updateNavigationDynamics(double speedKmh, double nextTurnDistanceM) {
+        this.currentSpeedKmh = Math.max(0.0, speedKmh);
+        this.nextTurnDistM = nextTurnDistanceM;
+        if (headingUpMode && autoZoomEnabled) {
+            recomputeSpeedAutoZoom();
+            invalidate();
+        }
     }
 
     public void setDestination(double lat, double lon, boolean focusNow) {
         this.destLat = lat;
         this.destLon = lon;
         if (focusNow) {
+            this.headingUpMode = false;
+            this.autoZoomEnabled = false;
             this.centerLat = lat;
             this.centerLon = lon;
-            this.zoom = 14;
+            this.targetZoom = 14.5f;
+            this.currentZoom = 14.5f;
         }
         invalidate();
     }
@@ -183,6 +239,9 @@ public class CircularMapView extends View {
         if (fitNow) {
             fitRouteBounds();
         } else {
+            if (headingUpMode && autoZoomEnabled) {
+                recomputeSpeedAutoZoom();
+            }
             invalidate();
         }
     }
@@ -190,36 +249,57 @@ public class CircularMapView extends View {
     public void clearRoute() {
         destLat = Double.NaN;
         destLon = Double.NaN;
+        nextTurnDistM = Double.NaN;
         routePoints.clear();
         pendingFitOnLayout = false;
+        manualZoomOffset = 0f;
+        headingUpMode = true;
+        autoZoomEnabled = true;
         if (!Double.isNaN(carLat) && !Double.isNaN(carLon)) {
             centerLat = carLat;
             centerLon = carLon;
-            zoom = 15;
+            recomputeSpeedAutoZoom();
         }
         invalidate();
     }
 
-    public void centerOnCar(int targetZoom) {
+    public void centerOnCar(int targetZoomHint) {
+        headingUpMode = true;
+        autoZoomEnabled = true;
+        manualZoomOffset = 0f;
         if (!Double.isNaN(carLat) && !Double.isNaN(carLon)) {
             centerLat = carLat;
             centerLon = carLon;
-            zoom = clampZoom(targetZoom);
-            invalidate();
+            recomputeSpeedAutoZoom();
+        } else {
+            targetZoom = clampFloatZoom(targetZoomHint);
         }
+        invalidate();
     }
 
     public void zoomIn() {
-        zoom = clampZoom(zoom + 1);
+        if (headingUpMode && autoZoomEnabled) {
+            manualZoomOffset = Math.min(2.0f, manualZoomOffset + 0.5f);
+            recomputeSpeedAutoZoom();
+        } else {
+            targetZoom = clampFloatZoom(targetZoom + 0.8f);
+        }
         invalidate();
     }
 
     public void zoomOut() {
-        zoom = clampZoom(zoom - 1);
+        if (headingUpMode && autoZoomEnabled) {
+            manualZoomOffset = Math.max(-2.5f, manualZoomOffset - 0.5f);
+            recomputeSpeedAutoZoom();
+        } else {
+            targetZoom = clampFloatZoom(targetZoom - 0.8f);
+        }
         invalidate();
     }
 
     public void fitRouteBounds() {
+        headingUpMode = false;
+        autoZoomEnabled = false;
         int w = getWidth();
         int h = getHeight();
         if (w <= 0 || h <= 0) {
@@ -261,14 +341,14 @@ public class CircularMapView extends View {
         centerLon = (minLon + maxLon) * 0.5;
 
         if (Math.abs(maxLat - minLat) < 1e-5 && Math.abs(maxLon - minLon) < 1e-5) {
-            zoom = 15;
+            targetZoom = 15.5f;
             invalidate();
             return;
         }
 
         float usableDiameter = Math.min(w, h) * 0.62f;
-        int bestZoom = MIN_ZOOM;
-        for (int z = MAX_ZOOM; z >= MIN_ZOOM; z--) {
+        float bestZoom = MIN_TILE_ZOOM;
+        for (float z = MAX_TILE_ZOOM; z >= MIN_TILE_ZOOM; z -= 0.25f) {
             double x1 = lonToWorldX(minLon, z);
             double x2 = lonToWorldX(maxLon, z);
             double y1 = latToWorldY(maxLat, z);
@@ -278,8 +358,38 @@ public class CircularMapView extends View {
                 break;
             }
         }
-        zoom = bestZoom;
+        targetZoom = bestZoom;
         invalidate();
+    }
+
+    /**
+     * Computes exact fractional target zoom from car speed and dial size so the driver
+     * always sees at least the required minimum road distance ahead (180 m at crawl up to
+     * ~1,350 m at highway speed), while smoothly zooming in when approaching a turn.
+     */
+    private void recomputeSpeedAutoZoom() {
+        double s = Math.max(0.0, Math.min(130.0, currentSpeedKmh));
+        double speedMs = s / 3.6;
+
+        // Required minimum road visible ahead (meters):
+        // 0 km/h -> 180 m, 30 km/h -> 350 m, 50 km/h -> 540 m, 70 km/h -> 770 m, 100 km/h -> 1190 m
+        double minRoadAheadM = Math.max(180.0, 140.0 + (speedMs * 20.0) + (s * s * 0.05));
+
+        // When nearing a turn (50 m .. 600 m), keep the turn visible while gently zooming closer
+        if (!Double.isNaN(nextTurnDistM) && nextTurnDistM > 50.0 && nextTurnDistM < 600.0) {
+            minRoadAheadM = Math.max(180.0, Math.min(minRoadAheadM, nextTurnDistM * 1.45));
+        }
+
+        int minDim = Math.min(getWidth(), getHeight());
+        // With car arrow at cy + 0.24*R and top banner occupying ~0.26*R, usable ahead space is ~0.98*R (= 0.49*diameter)
+        double aheadPx = (minDim > 40) ? (minDim * 0.49) : 260.0;
+        double refLat = !Double.isNaN(carLat) ? carLat : centerLat;
+        double cosLat = Math.max(0.2, Math.cos(Math.toRadians(refLat)));
+
+        double requiredMpp = minRoadAheadM / Math.max(100.0, aheadPx);
+        double exactZoom = Math.log((156543.03392 * cosLat) / requiredMpp) / Math.log(2.0);
+        float clamped = (float) Math.max(MIN_AUTO_ZOOM, Math.min(MAX_AUTO_ZOOM, exactZoom));
+        targetZoom = clampFloatZoom(clamped + manualZoomOffset);
     }
 
     public void shutdown() {
@@ -290,8 +400,12 @@ public class CircularMapView extends View {
     @Override
     protected void onSizeChanged(int w, int h, int oldw, int oldh) {
         super.onSizeChanged(w, h, oldw, oldh);
-        if (pendingFitOnLayout && w > 0 && h > 0) {
-            fitRouteBounds();
+        if (w > 0 && h > 0) {
+            if (pendingFitOnLayout) {
+                fitRouteBounds();
+            } else if (headingUpMode && autoZoomEnabled) {
+                recomputeSpeedAutoZoom();
+            }
         }
     }
 
@@ -308,12 +422,22 @@ public class CircularMapView extends View {
                 float dy = event.getY() - lastTouchY;
                 if (!isDragging && (Math.abs(dx) > 6f || Math.abs(dy) > 6f)) {
                     isDragging = true;
+                    // Pause heading-up lock while user drags manually; tap NAV to re-lock
+                    headingUpMode = false;
+                    autoZoomEnabled = false;
                 }
                 if (isDragging) {
-                    double cxWorld = lonToWorldX(centerLon, zoom) - dx;
-                    double cyWorld = latToWorldY(centerLat, zoom) - dy;
-                    centerLon = worldXToLon(cxWorld, zoom);
-                    centerLat = worldYToLat(cyWorld, zoom);
+                    // Convert screen drag delta back to North-Up world delta using active map rotation
+                    double rad = Math.toRadians(displayMapRotation);
+                    double cos = Math.cos(rad);
+                    double sin = Math.sin(rad);
+                    double worldDx = dx * cos - dy * sin;
+                    double worldDy = dx * sin + dy * cos;
+
+                    double cxWorld = lonToWorldX(centerLon, currentZoom) - worldDx;
+                    double cyWorld = latToWorldY(centerLat, currentZoom) - worldDy;
+                    centerLon = worldXToLon(cxWorld, currentZoom);
+                    centerLat = worldYToLat(cyWorld, currentZoom);
                     lastTouchX = event.getX();
                     lastTouchY = event.getY();
                     invalidate();
@@ -335,6 +459,47 @@ public class CircularMapView extends View {
         return super.performClick();
     }
 
+    private boolean stepSmoothAnimations() {
+        long now = SystemClock.uptimeMillis();
+        float dtSec = (lastAnimFrameMs == 0L) ? 0.016f : Math.min(0.1f, (now - lastAnimFrameMs) / 1000f);
+        lastAnimFrameMs = now;
+
+        boolean animating = false;
+
+        // 1. Smoothly ease vehicle bearing (shortest angular path across 359 -> 0)
+        float bearingDiff = shortestAngleDelta(displayBearing, targetBearing);
+        if (Math.abs(bearingDiff) > 0.25f) {
+            float alpha = 1f - (float) Math.exp(-dtSec * 6.5);
+            displayBearing = normalizeAngle(displayBearing + bearingDiff * alpha);
+            animating = true;
+        } else {
+            displayBearing = targetBearing;
+        }
+
+        // 2. Smoothly ease map rotation: Heading-Up (= displayBearing) in NAV mode, North-Up (= 0) in FIT mode
+        float desiredMapRot = headingUpMode ? displayBearing : 0f;
+        float rotDiff = shortestAngleDelta(displayMapRotation, desiredMapRot);
+        if (Math.abs(rotDiff) > 0.25f) {
+            float alpha = 1f - (float) Math.exp(-dtSec * 6.5);
+            displayMapRotation = normalizeAngle(displayMapRotation + rotDiff * alpha);
+            animating = true;
+        } else {
+            displayMapRotation = desiredMapRot;
+        }
+
+        // 3. Smoothly ease fractional zoom based on speed / route bounds
+        float zoomDiff = targetZoom - currentZoom;
+        if (Math.abs(zoomDiff) > 0.008f) {
+            float alpha = 1f - (float) Math.exp(-dtSec * 3.2);
+            currentZoom += zoomDiff * alpha;
+            animating = true;
+        } else {
+            currentZoom = targetZoom;
+        }
+
+        return animating;
+    }
+
     @Override
     protected void onDraw(Canvas canvas) {
         super.onDraw(canvas);
@@ -342,35 +507,60 @@ public class CircularMapView extends View {
         int h = getHeight();
         if (w <= 0 || h <= 0) return;
 
+        boolean needsMoreFrames = stepSmoothAnimations();
+
         float cx = w * 0.5f;
         float cy = h * 0.5f;
         float radius = Math.min(w, h) * 0.5f;
+
+        // In Heading-Up NAV mode, shift the car pivot downward so ~74% of the circle shows road AHEAD
+        float pivotX = cx;
+        float pivotY = headingUpMode ? (cy + radius * 0.24f) : cy;
 
         canvas.save();
         clipPath.reset();
         clipPath.addCircle(cx, cy, radius, Path.Direction.CW);
         canvas.clipPath(clipPath);
 
-        // 1. Background & road map tiles
+        // 1. Background
         canvas.drawRect(0, 0, w, h, pBg);
-        drawTiles(canvas, w, h, cx, cy);
 
-        // 2. Actual road route polyline (blue) or dashed fallback only if offline
-        drawRoute(canvas, cx, cy);
+        // 2. Rotated map layer (road tiles + driving route + destination pin)
+        // Rotating by -displayMapRotation keeps the car's forward heading straight UP (vertical)
+        canvas.save();
+        canvas.rotate(-displayMapRotation, pivotX, pivotY);
 
-        // 3. Destination pin
+        drawTiles(canvas, w, h, pivotX, pivotY);
+        drawRoute(canvas, pivotX, pivotY);
+
         if (!Double.isNaN(destLat) && !Double.isNaN(destLon)) {
-            float dx = (float) (lonToWorldX(destLon, zoom) - lonToWorldX(centerLon, zoom) + cx);
-            float dy = (float) (latToWorldY(destLat, zoom) - latToWorldY(centerLat, zoom) + cy);
+            float dx = (float) (lonToWorldX(destLon, currentZoom) - lonToWorldX(centerLon, currentZoom) + pivotX);
+            float dy = (float) (latToWorldY(destLat, currentZoom) - latToWorldY(centerLat, currentZoom) + pivotY);
             canvas.drawCircle(dx, dy, 13f, pPinStroke);
             canvas.drawCircle(dx, dy, 10f, pPinFill);
         }
 
-        // 4. Live rotating car arrow
+        canvas.restore();
+
+        // 3. Navigation car arrow
         if (!Double.isNaN(carLat) && !Double.isNaN(carLon)) {
-            float vx = (float) (lonToWorldX(carLon, zoom) - lonToWorldX(centerLon, zoom) + cx);
-            float vy = (float) (latToWorldY(carLat, zoom) - latToWorldY(centerLat, zoom) + cy);
-            drawCarArrow(canvas, vx, vy, carBearing);
+            if (headingUpMode) {
+                // Locked strictly VERTICAL (0 deg = pointing straight UP) after left/right turns
+                drawCarArrow(canvas, pivotX, pivotY, 0f);
+            } else {
+                // In FIT / overview mode, project car at its map position and rotate arrow relative to map
+                double wx = lonToWorldX(carLon, currentZoom) - lonToWorldX(centerLon, currentZoom);
+                double wy = latToWorldY(carLat, currentZoom) - latToWorldY(centerLat, currentZoom);
+                double rad = Math.toRadians(-displayMapRotation);
+                float sx = (float) (wx * Math.cos(rad) - wy * Math.sin(rad) + pivotX);
+                float sy = (float) (wx * Math.sin(rad) + wy * Math.cos(rad) + pivotY);
+                drawCarArrow(canvas, sx, sy, normalizeAngle(displayBearing - displayMapRotation));
+            }
+        }
+
+        // 4. Compact North compass indicator on left edge when map is rotated
+        if (Math.abs(shortestAngleDelta(0f, displayMapRotation)) > 3f) {
+            drawNorthCompass(canvas, cx - radius * 0.78f, cy, -displayMapRotation);
         }
 
         // 5. Attribution or tile diagnostic if 0 tiles loaded
@@ -380,61 +570,84 @@ public class CircularMapView extends View {
         canvas.drawText(footer, cx, h - 4f, pAttr);
 
         canvas.restore();
+
+        if (needsMoreFrames) {
+            postInvalidateOnAnimation();
+        }
     }
 
-    private void drawTiles(Canvas canvas, int w, int h, float cx, float cy) {
-        double centerWorldX = lonToWorldX(centerLon, zoom);
-        double centerWorldY = latToWorldY(centerLat, zoom);
+    private void drawNorthCompass(Canvas canvas, float x, float y, float northAngleDeg) {
+        canvas.save();
+        canvas.translate(x, y);
+        canvas.drawCircle(0f, 0f, 18f, pCompassBg);
+        canvas.rotate(northAngleDeg);
+        canvas.drawText("N", 0f, 7f, pCompassText);
+        canvas.restore();
+    }
 
-        double leftWorldX = centerWorldX - cx;
-        double topWorldY = centerWorldY - cy;
-        double rightWorldX = centerWorldX + cx;
-        double bottomWorldY = centerWorldY + cy;
+    private void drawTiles(Canvas canvas, int w, int h, float pivotX, float pivotY) {
+        // Choose base integer tile zoom slightly biased downward so street labels remain crisp on HiDPI screens
+        int tileZoom = clampTileZoom(Math.round(currentZoom - 0.30f));
+        float tileScale = (float) Math.pow(2.0, currentZoom - tileZoom);
 
-        int maxTile = (1 << zoom) - 1;
-        int startTileX = (int) Math.floor(leftWorldX / TILE_SIZE);
-        int endTileX = (int) Math.floor(rightWorldX / TILE_SIZE);
-        int startTileY = Math.max(0, (int) Math.floor(topWorldY / TILE_SIZE));
-        int endTileY = Math.min(maxTile, (int) Math.floor(bottomWorldY / TILE_SIZE));
+        double centerWorldX = lonToWorldX(centerLon, tileZoom);
+        double centerWorldY = latToWorldY(centerLat, tileZoom);
+
+        // Compute max radial screen distance from pivot so rotated corners never expose blank triangles
+        float dxEdge = Math.max(pivotX, w - pivotX);
+        float dyEdge = Math.max(pivotY, h - pivotY);
+        double maxScreenRadius = Math.hypot(dxEdge, dyEdge) + 24.0;
+        double worldRadius = maxScreenRadius / Math.max(0.25, tileScale);
+
+        int maxTile = (1 << tileZoom) - 1;
+        int startTileX = (int) Math.floor((centerWorldX - worldRadius) / TILE_SIZE);
+        int endTileX = (int) Math.floor((centerWorldX + worldRadius) / TILE_SIZE);
+        int startTileY = Math.max(0, (int) Math.floor((centerWorldY - worldRadius) / TILE_SIZE));
+        int endTileY = Math.min(maxTile, (int) Math.floor((centerWorldY + worldRadius) / TILE_SIZE));
+
+        canvas.save();
+        canvas.scale(tileScale, tileScale, pivotX, pivotY);
 
         for (int tx = startTileX; tx <= endTileX; tx++) {
             int wrappedX = ((tx % (maxTile + 1)) + (maxTile + 1)) % (maxTile + 1);
             for (int ty = startTileY; ty <= endTileY; ty++) {
-                float drawX = (float) (tx * TILE_SIZE - centerWorldX + cx);
-                float drawY = (float) (ty * TILE_SIZE - centerWorldY + cy);
+                float drawX = (float) (tx * TILE_SIZE - centerWorldX + pivotX);
+                float drawY = (float) (ty * TILE_SIZE - centerWorldY + pivotY);
 
-                String key = zoom + "_" + wrappedX + "_" + ty;
+                String key = tileZoom + "_" + wrappedX + "_" + ty;
                 Bitmap bmp = memCache.get(key);
                 if (bmp != null && !bmp.isRecycled()) {
                     canvas.drawBitmap(bmp, drawX, drawY, pTile);
                 } else {
                     canvas.drawRect(drawX, drawY, drawX + TILE_SIZE, drawY + TILE_SIZE, pGrid);
-                    requestTileAsync(zoom, wrappedX, ty, key);
+                    requestTileAsync(tileZoom, wrappedX, ty, key);
                 }
             }
         }
+
+        canvas.restore();
     }
 
-    private void drawRoute(Canvas canvas, float cx, float cy) {
-        double centerWorldX = lonToWorldX(centerLon, zoom);
-        double centerWorldY = latToWorldY(centerLat, zoom);
+    private void drawRoute(Canvas canvas, float pivotX, float pivotY) {
+        double centerWorldX = lonToWorldX(centerLon, currentZoom);
+        double centerWorldY = latToWorldY(centerLat, currentZoom);
 
         if (routePoints.size() >= 2) {
             routePath.reset();
             for (int i = 0; i < routePoints.size(); i++) {
                 double[] pt = routePoints.get(i);
-                float sx = (float) (lonToWorldX(pt[1], zoom) - centerWorldX + cx);
-                float sy = (float) (latToWorldY(pt[0], zoom) - centerWorldY + cy);
+                float sx = (float) (lonToWorldX(pt[1], currentZoom) - centerWorldX + pivotX);
+                float sy = (float) (latToWorldY(pt[0], currentZoom) - centerWorldY + pivotY);
                 if (i == 0) routePath.moveTo(sx, sy);
                 else routePath.lineTo(sx, sy);
             }
             canvas.drawPath(routePath, pHalo);
             canvas.drawPath(routePath, pRoute);
         } else if (!Double.isNaN(carLat) && !Double.isNaN(destLat)) {
-            float sx1 = (float) (lonToWorldX(carLon, zoom) - centerWorldX + cx);
-            float sy1 = (float) (latToWorldY(carLat, zoom) - centerWorldY + cy);
-            float sx2 = (float) (lonToWorldX(destLon, zoom) - centerWorldX + cx);
-            float sy2 = (float) (latToWorldY(destLat, zoom) - centerWorldY + cy);
+            float sx1 = (float) (lonToWorldX(carLon, currentZoom) - centerWorldX + pivotX);
+            float sy1 = (float) (latToWorldY(carLat, currentZoom) - centerWorldY + pivotY);
+            float sx2 = (float) (lonToWorldX(destLon, currentZoom) - centerWorldX + pivotX);
+            float sy2 = (float) (latToWorldY(destLat, currentZoom) - centerWorldY + pivotY);
             canvas.drawLine(sx1, sy1, sx2, sy2, pFallback);
         }
     }
@@ -444,10 +657,10 @@ public class CircularMapView extends View {
         canvas.translate(x, y);
         canvas.rotate(bearingDeg);
         arrowPath.reset();
-        arrowPath.moveTo(0f, -20f);
-        arrowPath.lineTo(14f, 15f);
-        arrowPath.lineTo(0f, 7f);
-        arrowPath.lineTo(-14f, 15f);
+        arrowPath.moveTo(0f, -22f);
+        arrowPath.lineTo(15f, 16f);
+        arrowPath.lineTo(0f, 8f);
+        arrowPath.lineTo(-15f, 16f);
         arrowPath.close();
         canvas.drawPath(arrowPath, pArrowFill);
         canvas.drawPath(arrowPath, pArrowStroke);
@@ -455,7 +668,12 @@ public class CircularMapView extends View {
     }
 
     private void requestTileAsync(final int z, final int x, final int y, final String key) {
-        if (tileExecutor.isShutdown() || !inFlight.add(key)) return;
+        if (tileExecutor.isShutdown()) return;
+        Long lastFail = failedTileTimes.get(key);
+        if (lastFail != null && (SystemClock.uptimeMillis() - lastFail) < FAILED_TILE_RETRY_MS) {
+            return;
+        }
+        if (!inFlight.add(key)) return;
 
         tileExecutor.execute(() -> {
             try {
@@ -465,6 +683,7 @@ public class CircularMapView extends View {
                     if (diskBmp != null) {
                         memCache.put(key, diskBmp);
                         tilesLoadedCount++;
+                        failedTileTimes.remove(key);
                         postInvalidate();
                         return;
                     }
@@ -510,6 +729,7 @@ public class CircularMapView extends View {
                                 memCache.put(key, bmp);
                                 tilesLoadedCount++;
                                 lastTileError = null;
+                                failedTileTimes.remove(key);
                                 try (FileOutputStream fos = new FileOutputStream(cachedFile)) {
                                     fos.write(bytes);
                                 } catch (Exception ignored) {}
@@ -527,6 +747,7 @@ public class CircularMapView extends View {
                     }
                 }
                 if (err != null) {
+                    failedTileTimes.put(key, SystemClock.uptimeMillis());
                     lastTileError = err;
                     postInvalidate();
                 }
@@ -536,32 +757,50 @@ public class CircularMapView extends View {
         });
     }
 
-    private int clampZoom(int z) {
-        return Math.max(MIN_ZOOM, Math.min(MAX_ZOOM, z));
+    // ------------------------------------------------------------------
+    // Projection & Angle Helpers
+    // ------------------------------------------------------------------
+
+    private int clampTileZoom(int z) {
+        return Math.max(MIN_TILE_ZOOM, Math.min(MAX_TILE_ZOOM, z));
     }
 
-    private double lonToWorldX(double lon, int z) {
-        double scale = TILE_SIZE * (1 << z);
+    private float clampFloatZoom(float z) {
+        return Math.max((float) MIN_TILE_ZOOM, Math.min((float) MAX_TILE_ZOOM, z));
+    }
+
+    private float normalizeAngle(float deg) {
+        float a = deg % 360f;
+        return (a < 0f) ? (a + 360f) : a;
+    }
+
+    private float shortestAngleDelta(float fromDeg, float toDeg) {
+        float diff = (toDeg - fromDeg + 540f) % 360f - 180f;
+        return (diff < -180f) ? (diff + 360f) : diff;
+    }
+
+    private double lonToWorldX(double lon, double z) {
+        double scale = TILE_SIZE * Math.pow(2.0, z);
         return ((lon + 180.0) / 360.0) * scale;
     }
 
-    private double latToWorldY(double lat, int z) {
+    private double latToWorldY(double lat, double z) {
         double clamped = Math.max(-85.05112878, Math.min(85.05112878, lat));
         double rad = Math.toRadians(clamped);
-        double scale = TILE_SIZE * (1 << z);
+        double scale = TILE_SIZE * Math.pow(2.0, z);
         return (1.0 - Math.log(Math.tan(rad) + (1.0 / Math.cos(rad))) / Math.PI) * 0.5 * scale;
     }
 
-    private double worldXToLon(double x, int z) {
-        double scale = TILE_SIZE * (1 << z);
+    private double worldXToLon(double x, double z) {
+        double scale = TILE_SIZE * Math.pow(2.0, z);
         double lon = (x / scale) * 360.0 - 180.0;
         while (lon > 180.0) lon -= 360.0;
         while (lon < -180.0) lon += 360.0;
         return lon;
     }
 
-    private double worldYToLat(double y, int z) {
-        double scale = TILE_SIZE * (1 << z);
+    private double worldYToLat(double y, double z) {
+        double scale = TILE_SIZE * Math.pow(2.0, z);
         double n = Math.PI - (2.0 * Math.PI * y) / scale;
         return Math.toDegrees(Math.atan(Math.sinh(n)));
     }

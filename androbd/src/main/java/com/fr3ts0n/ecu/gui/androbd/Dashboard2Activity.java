@@ -188,6 +188,10 @@ public class Dashboard2Activity extends AppCompatActivity
     private double currLat = Double.NaN;
     private double currLon = Double.NaN;
     private float currBearing = 0f;
+	private double prevGpsLat = Double.NaN;
+    private double prevGpsLon = Double.NaN;
+    private double gpsSpeedKmh = 0.0;
+    private boolean autoSwitchToNavOnDrive = false;
 
     private String destName = "";
     private double destLat = Double.NaN;
@@ -264,16 +268,34 @@ public class Dashboard2Activity extends AppCompatActivity
         locationManager = (LocationManager) getSystemService(LOCATION_SERVICE);
         updateMapBannerText();
     }
+	private double getEffectiveSpeedKmh() {
+        return (state.connected && state.speedKmh > 0.5) ? state.speedKmh : gpsSpeedKmh;
+    }
 
+    private double getNextTurnDistanceM() {
+        if (navSteps.isEmpty() || currentStepIdx >= navSteps.size() || Double.isNaN(currLat)) {
+            return Double.NaN;
+        }
+        NavStep next = navSteps.get(currentStepIdx);
+        float[] d = new float[1];
+        Location.distanceBetween(currLat, currLon, next.lat, next.lon, d);
+        return d[0];
+    }
     private void toggleNavCameraMode() {
         if (mapView == null) return;
+        autoSwitchToNavOnDrive = false;
         followCarMode = !followCarMode;
         if (followCarMode) {
-            if (btnRecenterNav != null) btnRecenterNav.setText("NAV");
+            if (btnRecenterNav != null) {
+                btnRecenterNav.setText("NAV");
+            }
             mapView.centerOnCar(16);
-            Toast.makeText(this, "Navigation: Follow Car", Toast.LENGTH_SHORT).show();
+            mapView.updateNavigationDynamics(getEffectiveSpeedKmh(), getNextTurnDistanceM());
+            Toast.makeText(this, "Navigation: Vertical Heading-Up + Auto-Zoom", Toast.LENGTH_SHORT).show();
         } else {
-            if (btnRecenterNav != null) btnRecenterNav.setText("FIT");
+            if (btnRecenterNav != null) {
+                btnRecenterNav.setText("FIT");
+            }
             mapView.fitRouteBounds();
             Toast.makeText(this, "Navigation: Full Route View", Toast.LENGTH_SHORT).show();
         }
@@ -430,17 +452,53 @@ public class Dashboard2Activity extends AppCompatActivity
         }
     }
 
-    @Override
+	@Override
     public void onLocationChanged(@NonNull Location loc) {
-        currLat = loc.getLatitude();
-        currLon = loc.getLongitude();
-        if (loc.hasBearing() && loc.getSpeed() > 0.8f) {
-            currBearing = loc.getBearing();
+        double newLat = loc.getLatitude();
+        double newLon = loc.getLongitude();
+        if (loc.hasSpeed()) {
+            gpsSpeedKmh = Math.max(0.0, loc.getSpeed() * 3.6);
         }
+
+        if (loc.hasBearing() && loc.getSpeed() > 1.0f) {
+            currBearing = loc.getBearing();
+        } else if (!Double.isNaN(prevGpsLat) && !Double.isNaN(prevGpsLon)) {
+            float[] res = new float[2];
+            Location.distanceBetween(prevGpsLat, prevGpsLon, newLat, newLon, res);
+            if (res[0] >= 2.5f) {
+                currBearing = (res[1] + 360f) % 360f;
+            }
+        }
+
+        if (Double.isNaN(prevGpsLat)) {
+            prevGpsLat = newLat;
+            prevGpsLon = newLon;
+        } else {
+            float[] moved = new float[1];
+            Location.distanceBetween(prevGpsLat, prevGpsLon, newLat, newLon, moved);
+            if (moved[0] >= 2.5f) {
+                prevGpsLat = newLat;
+                prevGpsLon = newLon;
+            }
+        }
+
+        currLat = newLat;
+        currLon = newLon;
+
+        double effectiveSpeed = getEffectiveSpeedKmh();
+        if (!followCarMode && autoSwitchToNavOnDrive && effectiveSpeed >= 10.0) {
+            followCarMode = true;
+            autoSwitchToNavOnDrive = false;
+            if (btnRecenterNav != null) {
+                btnRecenterNav.setText("NAV");
+            }
+        }
+
+        updateActiveNavStep();
         if (mapView != null) {
             mapView.setCarLocation(currLat, currLon, currBearing, followCarMode);
+            mapView.updateNavigationDynamics(effectiveSpeed, getNextTurnDistanceM());
         }
-        updateActiveNavStep();
         updateMapBannerText();
 
         if (!Double.isNaN(destLat)) {
@@ -448,7 +506,7 @@ public class Dashboard2Activity extends AppCompatActivity
             boolean needRoadRoute = (mapView != null && !mapView.hasRoadRoute());
             long retryInterval = needRoadRoute ? 10_000L : 25_000L;
             if (pendingRouteOnGps || (now - lastRouteFetchMs > retryInterval)) {
-                boolean fitFirst = pendingRouteOnGps || needRoadRoute;
+                boolean fitFirst = !followCarMode && (pendingRouteOnGps || needRoadRoute);
                 pendingRouteOnGps = false;
                 fetchDrivingRouteAsync(fitFirst);
             }
@@ -661,7 +719,12 @@ public class Dashboard2Activity extends AppCompatActivity
         navSteps.clear();
         currentStepIdx = 0;
         followCarMode = false; // Show full route overview first
-        if (btnRecenterNav != null) btnRecenterNav.setText("FIT");
+        boolean alreadyDriving = (getEffectiveSpeedKmh() >= 8.0);
+		followCarMode = alreadyDriving;
+		autoSwitchToNavOnDrive = !alreadyDriving;
+		if (btnRecenterNav != null) {
+			 btnRecenterNav.setText(followCarMode ? "NAV" : "FIT");
+		}
 
         state.rightDialTelemetryMode = false;
         if (mapContainer != null) mapContainer.setVisibility(View.VISIBLE);
@@ -692,7 +755,7 @@ public class Dashboard2Activity extends AppCompatActivity
         } else {
             pendingRouteOnGps = false;
             tvMapBanner.setText("Calculating route...");
-            fetchDrivingRouteAsync(true);
+            fetchDrivingRouteAsync(!followCarMode);
         }
     }
 
@@ -1302,6 +1365,9 @@ public class Dashboard2Activity extends AppCompatActivity
                 state.rpmWarningActive = alert.rpmExceeded;
                 syncAlertConfigToState();
             }
+			if (mapView != null && followCarMode) {
+             mapView.updateNavigationDynamics(getEffectiveSpeedKmh(), getNextTurnDistanceM());
+			}
 			clusterView.updateData(state);
         } catch (Throwable ignored) {}
     }
